@@ -135,7 +135,7 @@ impl VfsError {
         }
     }
 
-    fn map_paths(self, f: impl Fn(VPath) -> VPath) -> Self {
+    pub(crate) fn map_paths(self, f: impl Fn(VPath) -> VPath) -> Self {
         match self {
             Self::NotFound(p) => Self::NotFound(f(p)),
             Self::AlreadyExists(p) => Self::AlreadyExists(f(p)),

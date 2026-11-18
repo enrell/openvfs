@@ -7,7 +7,8 @@ use std::any::Any;
 use std::sync::Arc;
 
 use openvfs::{
-    DirEntry, FileSystem, MemoryFs, Metadata, MountFs, OpenOptions, OverlayFs, PhysicalFs, Symlinks, VPath, VfsFile,
+    CaseFoldFs, DirEntry, FileSystem, MemoryFs, Metadata, MountFs, OpenOptions, OverlayFs, PhysicalFs, Symlinks, VPath,
+    VfsFile,
 };
 
 use super::{Entry, TempDir, Tree, populate};
@@ -132,6 +133,29 @@ pub fn mounted_nested(initial: &Tree) -> Fixture {
     Fixture::plain(Arc::new(outer))
 }
 
+/// Case folding over memory: every name is unique ignoring case, so it must
+/// behave exactly like the backend it wraps.
+pub fn casefold_memory(initial: &Tree) -> Fixture {
+    Fixture::plain(Arc::new(CaseFoldFs::new(mem_with(initial))))
+}
+
+/// Case folding over a host directory (the Linux layer of a game's view).
+pub fn casefold_physical(initial: &Tree) -> Fixture {
+    let (fs, dir) = disk_with(initial, Symlinks::Deny);
+    Fixture::plain(Arc::new(CaseFoldFs::new(fs))).guard(dir)
+}
+
+/// The shape Loom mounts on Linux: a case-folded host upper over case-folded
+/// lowers, with case-insensitive whiteouts.
+pub fn overlay_casefold(initial: &Tree) -> Fixture {
+    let (lower, lower_dir) = disk_with(initial, Symlinks::Deny);
+    let upper_dir = TempDir::new("fixture-upper");
+    let upper: Arc<dyn FileSystem> = Arc::new(CaseFoldFs::new(PhysicalFs::new(upper_dir.path()).unwrap()));
+    let folded: Arc<dyn FileSystem> = Arc::new(CaseFoldFs::new(Arc::clone(&lower)));
+    let fs = Arc::new(OverlayFs::with_layers(upper, vec![folded]).case_insensitive(true));
+    Fixture { fs, immutable: vec![(lower, initial.clone())], guards: Vec::new() }.guard(lower_dir).guard(upper_dir)
+}
+
 /// A third-party-style backend implementing *only* the seven required trait
 /// methods, so the default `remove_dir_all` / `copy_file` / `exists` are tested.
 pub fn minimal(initial: &Tree) -> Fixture {
@@ -180,6 +204,9 @@ macro_rules! for_each_fixture {
             mounted,
             mounted_nested,
             minimal,
+            casefold_memory,
+            casefold_physical,
+            overlay_casefold,
         );
     };
 }
