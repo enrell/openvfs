@@ -46,6 +46,10 @@ know nothing about it. That is the bridge layer, and it is backend-agnostic: wha
   drive/directory via [WinFsp](https://winfsp.dev) — bound dynamically at runtime, so no SDK is needed to build;
   the runtime DLL is discovered in installed layouts (registry `InstallDir`, SxS) and never needs to be on
   `PATH`. Every process sees the mount.
+- **System-wide** ([`openvfs-fuse`](crates/openvfs-fuse), Linux): mounts any `FileSystem` as a real directory
+  via FUSE through the `fusermount3` helper — no libfuse, no root. With `case_insensitive` and
+  [`CaseFoldFs`](crates/openvfs/src/casefold.rs) layers, programs running under Wine/Proton see Windows-style
+  case-insensitive names.
 - **Per-process** ([`openvfs-hook`](crates/openvfs-hook), Windows): a DLL that gives one process a virtualized
   view of a directory by detouring Win32 file APIs, without a driver. Foundation-grade; see
   [`docs/hook-spec.md`](docs/hook-spec.md) for the coverage matrix and risks.

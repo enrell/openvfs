@@ -3,6 +3,19 @@
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the project follows
 [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **`openvfs-fuse`** (Linux): mounts any `FileSystem` through FUSE via the setuid `fusermount3` helper — no
+  libfuse, no root. Read/write, per-open handles that reopen for writing only on the first write (an overlay
+  copies a file up only when it changes), directory snapshots per `opendir`, multi-threaded dispatch with one
+  `/dev/fuse` descriptor per thread, optional case folding (one inode per folded path). Unmounting is lazy, so a
+  program still holding files open doesn't block it. Real-mount tests self-skip where FUSE is unavailable;
+  `serve` and `layers` examples mount host folders by hand.
+- `CaseFoldFs` (`open-vfs`): wraps any backend so every path component resolves ignoring case, as on Windows;
+  listings are cached and dropped by every change made through the wrapper. Runs the conformance and differential
+  suites over memory, a host folder, and an overlay of case-folded layers.
+
 ## [0.1.2] — 2026-10-23
 
 ### Removed
