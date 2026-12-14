@@ -8,6 +8,7 @@
 //! | [`MemoryFs`]     | Everything in RAM, atomic operations, optional byte quota.         |
 //! | [`PhysicalFs`]   | A host directory, confined so paths and links can't escape it.     |
 //! | [`ReadOnlyFs`]   | Wraps any backend and rejects writes.                              |
+//! | [`CaseFoldFs`]   | Wraps any backend and ignores case, as Windows does.               |
 //! | [`MountFs`]      | A mount table composing backends into one namespace.               |
 //! | [`OverlayFs`]    | Copy-on-write layers with change tracking and commit.              |
 //!
@@ -45,6 +46,7 @@
 
 #![warn(missing_docs)]
 
+mod casefold;
 mod error;
 mod fs;
 mod memory;
@@ -57,6 +59,7 @@ mod readonly;
 mod sync;
 mod vfs;
 
+pub use casefold::CaseFoldFs;
 pub use error::{Result, VfsError};
 pub use fs::{DirEntry, FileSystem, FileType, Metadata, OpenOptions, VfsFile};
 pub use memory::MemoryFs;
@@ -71,7 +74,7 @@ pub use vfs::Vfs;
 /// Everything needed for typical use: `use openvfs::prelude::*;`.
 pub mod prelude {
     pub use crate::{
-        Change, DirEntry, FileSystem, FileType, FoldedPath, MemoryFs, Metadata, MountFs, OpenOptions, OverlayFs,
-        PhysicalFs, ReadOnlyFs, Symlinks, VPath, Vfs, VfsError, VfsFile,
+        CaseFoldFs, Change, DirEntry, FileSystem, FileType, FoldedPath, MemoryFs, Metadata, MountFs, OpenOptions,
+        OverlayFs, PhysicalFs, ReadOnlyFs, Symlinks, VPath, Vfs, VfsError, VfsFile,
     };
 }

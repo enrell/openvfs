@@ -1,0 +1,26 @@
+[package]
+name = "openvfs-fuse"
+description = "Mount any openvfs FileSystem as a real Linux directory via FUSE (fusermount3; no libfuse needed)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+openvfs = { package = "open-vfs", path = "../openvfs" }
+
+# The binding exists only on Linux; elsewhere the crate compiles to a stub
+# whose mounts fail with `Error::UnsupportedPlatform`.
+[target.'cfg(target_os = "linux")'.dependencies]
+# Default features: the pure-Rust mount through the setuid `fusermount3`
+# helper, so neither libfuse nor its headers are needed to build or run.
+fuser = "0.18"
+# Already in the graph through fuser; used for the caller's uid/gid and the
+# open(2) flag constants.
+nix = { version = "0.31", default-features = false, features = ["user"] }
+
+[lints]
+workspace = true
