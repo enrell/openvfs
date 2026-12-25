@@ -217,6 +217,81 @@ fn case_only_renames_and_removals_by_another_spelling() {
 }
 
 #[test]
+fn append_writes_at_the_end_wherever_the_cursor_is() {
+    if !fuse() {
+        return;
+    }
+    let (backing, point) = (Temp::new("append-backing"), Temp::new("append-point"));
+    put(backing.path(), "old.log", "one");
+    let mount = Mount::mount(PhysicalFs::new(backing.path()).unwrap(), point.path(), MountOptions::default()).unwrap();
+    let view = mount.mountpoint().to_path_buf();
+
+    // Both ways a handle comes to be: creating the file, and opening one.
+    for name in ["new.log", "old.log"] {
+        let mut f = fs::OpenOptions::new().read(true).append(true).create(true).open(view.join(name)).unwrap();
+        f.write_all(b"+two").unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(b"+three").unwrap();
+        let before = fs::read_to_string(view.join(name)).unwrap();
+        assert!(before.ends_with("+two+three"), "{name}: {before:?}");
+        f.set_len(0).unwrap(); // rotated in place
+        f.write_all(b"after").unwrap();
+        assert_eq!(fs::read(view.join(name)).unwrap(), b"after", "{name}");
+    }
+}
+
+#[test]
+fn a_reader_opened_before_a_copy_up_sees_the_writes() {
+    if !fuse() {
+        return;
+    }
+    let (upper, lower, point) = (Temp::new("stale-upper"), Temp::new("stale-lower"), Temp::new("stale-point"));
+    // Larger than the kernel reads ahead, so the tail is not cached at open.
+    let body = "a".repeat(1 << 20);
+    for name in ["written", "truncated", "recreated", "dir/moved"] {
+        put(lower.path(), name, &body);
+    }
+    let overlay =
+        OverlayFs::new(PhysicalFs::new(upper.path()).unwrap(), Arc::new(PhysicalFs::new(lower.path()).unwrap()));
+    let mount = Mount::mount(overlay, point.path(), MountOptions::default()).unwrap();
+    let view = mount.mountpoint().to_path_buf();
+    let tail = |f: &mut fs::File| {
+        let mut buf = [0; 3];
+        f.seek(SeekFrom::Start((1 << 20) - 3)).unwrap();
+        f.read_exact(&mut buf).unwrap();
+        buf
+    };
+    let overwrite_tail = |path: PathBuf| {
+        let mut f = fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.seek(SeekFrom::Start((1 << 20) - 3)).unwrap();
+        f.write_all(b"new").unwrap();
+    };
+
+    let mut reader = fs::File::open(view.join("written")).unwrap();
+    overwrite_tail(view.join("written"));
+    assert_eq!(&tail(&mut reader), b"new");
+
+    let mut reader = fs::File::open(view.join("truncated")).unwrap();
+    fs::write(view.join("truncated"), format!("{}new", "b".repeat((1 << 20) - 3))).unwrap();
+    assert_eq!(&tail(&mut reader), b"new");
+
+    let mut reader = fs::File::open(view.join("recreated")).unwrap();
+    let mut writer =
+        fs::OpenOptions::new().write(true).create(true).truncate(false).open(view.join("recreated")).unwrap();
+    writer.seek(SeekFrom::Start((1 << 20) - 3)).unwrap();
+    writer.write_all(b"new").unwrap();
+    assert_eq!(&tail(&mut reader), b"new");
+
+    // A folder that moves takes its open files with it, readers and writers.
+    let mut writer = fs::OpenOptions::new().write(true).open(view.join("dir/moved")).unwrap();
+    writer.write_all(b"1").unwrap();
+    fs::rename(view.join("dir"), view.join("dir2")).unwrap();
+    writer.write_all(b"2").unwrap();
+    drop(writer);
+    assert!(fs::read_to_string(view.join("dir2/moved")).unwrap().starts_with("12a"));
+}
+
+#[test]
 fn unmounting_with_a_file_open_detaches_the_view() {
     if !fuse() {
         return;

@@ -4,8 +4,8 @@
 
 use windows_sys::Win32::Foundation::{GENERIC_ALL, GENERIC_WRITE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_ALWAYS, CREATE_NEW, FILE_APPEND_DATA, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, OPEN_ALWAYS,
-    OPEN_EXISTING, TRUNCATE_EXISTING, WRITE_DAC, WRITE_OWNER,
+    CREATE_ALWAYS, CREATE_NEW, DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+    FILE_WRITE_EA, OPEN_ALWAYS, OPEN_EXISTING, TRUNCATE_EXISTING, WRITE_DAC, WRITE_OWNER,
 };
 
 /// `true` if a `FindFirstFile` pattern contains wildcards (`*`, `?` and the
@@ -40,6 +40,14 @@ pub fn wants_write(access: u32, disposition: u32) -> bool {
         | WRITE_DAC
         | WRITE_OWNER;
     access & WRITE_BITS != 0 || matches!(disposition, CREATE_NEW | CREATE_ALWAYS | TRUNCATE_EXISTING)
+}
+
+/// `true` if a handle with this `dwDesiredAccess` can delete or rename what it
+/// is open on, so it must not be open on a layer. `MAXIMUM_ALLOWED` asks for
+/// whatever the caller may do, which includes that.
+pub fn wants_delete(access: u32) -> bool {
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    access & (DELETE | FILE_DELETE_CHILD | GENERIC_ALL | MAXIMUM_ALLOWED) != 0
 }
 
 /// `true` if the disposition can create a missing file.
@@ -178,6 +186,14 @@ mod tests {
         assert!(!may_create(OPEN_EXISTING));
         assert!(truncates(TRUNCATE_EXISTING));
         assert!(requires_existing(OPEN_EXISTING));
+    }
+
+    #[test]
+    fn delete_access() {
+        assert!(wants_delete(DELETE));
+        assert!(wants_delete(0x0200_0000)); // MAXIMUM_ALLOWED
+        assert!(!wants_delete(0x8000_0000)); // GENERIC_READ
+        assert!(!wants_delete(GENERIC_WRITE));
     }
 
     #[test]

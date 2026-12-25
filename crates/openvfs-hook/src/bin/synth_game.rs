@@ -110,6 +110,10 @@ fn run(root: &Path, lines: &mut Vec<String>) {
     rec(lines, "setattr", set_attrs(&root.join("base_write.txt"), 0x01)); // READONLY
     rec(lines, "setattr_back", set_attrs(&root.join("base_write.txt"), 0x80)); // NORMAL
 
+    // -- operations that used to destroy data --------------------------------
+    #[cfg(windows)]
+    data_safety(root, lines);
+
     // -- relative path -------------------------------------------------------
     #[cfg(windows)]
     {
@@ -227,6 +231,163 @@ fn set_attrs(p: &Path, attrs: u32) -> String {
     // SAFETY: `w` NUL-terminated.
     let ok = unsafe { SetFileAttributesW(w.as_ptr(), attrs) };
     if ok != 0 { "ok".into() } else { format!("err:{}", unsafe { GetLastError() }) }
+}
+
+/// Everything below `dir`, found with `FindFirstFileW`, keeping each search
+/// open while its subfolders are searched.
+#[cfg(windows)]
+fn walk(dir: &Path, prefix: &str, found: &mut Vec<String>) {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FindClose, FindFirstFileW, FindNextFileW, WIN32_FIND_DATAW,
+    };
+
+    let pattern = wide(&dir.join("*"));
+    let mut data = WIN32_FIND_DATAW::default();
+    // SAFETY: `pattern` is NUL-terminated; `data` is the out-buffer.
+    let h = unsafe { FindFirstFileW(pattern.as_ptr(), &mut data) };
+    if h == INVALID_HANDLE_VALUE {
+        return;
+    }
+    loop {
+        let len = data.cFileName.iter().position(|&c| c == 0).unwrap_or(data.cFileName.len());
+        let name = String::from_utf16_lossy(&data.cFileName[..len]);
+        if name != "." && name != ".." {
+            found.push(format!("{prefix}{name}"));
+            if data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                walk(&dir.join(&name), &format!("{prefix}{name}/"), found);
+            }
+        }
+        // SAFETY: `h` is a live search; `data` is the out-buffer.
+        if unsafe { FindNextFileW(h, &mut data) } == 0 {
+            break;
+        }
+    }
+    // SAFETY: `h` is a live search.
+    unsafe { FindClose(h) };
+}
+
+#[cfg(windows)]
+fn last_error(ok: i32) -> String {
+    // SAFETY: no preconditions.
+    if ok != 0 { "ok".into() } else { format!("err:{}", unsafe { windows_sys::Win32::Foundation::GetLastError() }) }
+}
+
+#[cfg(windows)]
+fn move_replacing(src: &Path, dst: &Path) -> String {
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
+    let (s, d) = (wide(src), wide(dst));
+    // SAFETY: both buffers are NUL-terminated.
+    last_error(unsafe { MoveFileExW(s.as_ptr(), d.as_ptr(), MOVEFILE_REPLACE_EXISTING) })
+}
+
+/// Opens `path` to delete or rename it, and hands the handle to `act`.
+#[cfg(windows)]
+fn with_delete_handle(path: &Path, act: impl FnOnce(windows_sys::Win32::Foundation::HANDLE) -> i32) -> String {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::DELETE;
+    match std::fs::OpenOptions::new().access_mode(DELETE).open(path) {
+        Ok(file) => last_error(act(file.as_raw_handle())),
+        Err(e) => format!("err:{}", e.raw_os_error().unwrap_or(-1)),
+    }
+}
+
+#[cfg(windows)]
+fn delete_by_handle(path: &Path) -> String {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+    with_delete_handle(path, |h| {
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: `info` is the structure this class takes, of the size given.
+        unsafe {
+            SetFileInformationByHandle(h, FileDispositionInfo, (&raw const info).cast(), size_of_val(&info) as u32)
+        }
+    })
+}
+
+#[cfg(windows)]
+fn rename_by_handle(path: &Path, to: &Path) -> String {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_RENAME_INFO, FileRenameInfo, SetFileInformationByHandle};
+    let name = wide(to);
+    let at = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let len = (at + name.len() * 2).max(size_of::<FILE_RENAME_INFO>());
+    let mut buf = vec![0u64; len.div_ceil(8)];
+    let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: `buf` is zeroed, aligned and large enough for the header and name.
+    unsafe {
+        (*info).FileNameLength = ((name.len() - 1) * 2) as u32;
+        std::ptr::copy_nonoverlapping(name.as_ptr(), buf.as_mut_ptr().cast::<u8>().add(at).cast(), name.len());
+    }
+    with_delete_handle(path, |h| {
+        // SAFETY: the buffer holds a FILE_RENAME_INFO of `len` bytes.
+        unsafe { SetFileInformationByHandle(h, FileRenameInfo, info.cast(), len as u32) }
+    })
+}
+
+/// How many different handles `count` searches, all left open, are given.
+#[cfg(windows)]
+fn distinct_searches(dir: &Path, count: usize) -> usize {
+    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+    let pattern = wide(&dir.join("*"));
+    let handles: Vec<_> = (0..count)
+        .map(|_| {
+            let mut data = WIN32_FIND_DATAW::default();
+            // SAFETY: `pattern` is NUL-terminated; `data` is the out-buffer.
+            unsafe { FindFirstFileW(pattern.as_ptr(), &mut data) }
+        })
+        .collect();
+    let distinct: std::collections::HashSet<usize> = handles.iter().map(|&h| h as usize).collect();
+    for &h in &handles {
+        // SAFETY: closing a search handle twice just fails the second time.
+        unsafe { FindClose(h) };
+    }
+    distinct.len()
+}
+
+#[cfg(windows)]
+fn data_safety(root: &Path, lines: &mut Vec<String>) {
+    let mut found = Vec::new();
+    walk(&root.join("walk"), "", &mut found);
+    found.sort();
+    rec(lines, "walk", found.join(","));
+    rec(lines, "open_searches", distinct_searches(root, 64));
+
+    // A replace that fails must leave the destination alone.
+    let save = root.join("save.dat");
+    rec(lines, "save_write", try_write(&save, "save"));
+    rec(lines, "replace_fail", move_replacing(&root.join("..").join("missing.tmp"), &save));
+    rec(lines, "save_after", read_to_s(&save));
+
+    // A change of case is not a replacement of one file by another.
+    rec(lines, "recase", move_replacing(&root.join("Case.txt"), &root.join("case.txt")));
+    rec(lines, "recase_read", read_to_s(&root.join("case.txt")));
+
+    // A folder moves with what every layer puts in it.
+    rec(lines, "movedir", move_file(&root.join("tree"), &root.join("moved_tree")));
+    rec(lines, "moved_list", list_dir(&root.join("moved_tree")));
+    rec(lines, "moved_deep", read_to_s(&root.join("moved_tree").join("sub").join("lo.txt")));
+    rec(lines, "tree_left", root.join("tree").exists());
+
+    // A file that was already changed leaves its old name too.
+    rec(lines, "mm_write", try_write(&root.join("mm.txt"), "changed"));
+    rec(lines, "move_modified", move_file(&root.join("mm.txt"), &root.join("mm2.txt")));
+    rec(lines, "mm_left", root.join("mm.txt").exists());
+    rec(lines, "mm_read", read_to_s(&root.join("mm2.txt")));
+
+    // Deleting and renaming through a handle never reaches a layer.
+    rec(lines, "handle_delete", delete_by_handle(&root.join("handle_del.txt")));
+    rec(lines, "handle_deleted_left", root.join("handle_del.txt").exists());
+    rec(lines, "handle_rename", rename_by_handle(&root.join("handle_ren.txt"), &root.join("handle_ren2.txt")));
+    rec(lines, "handle_renamed_read", read_to_s(&root.join("handle_ren2.txt")));
+    rec(lines, "handle_old_left", root.join("handle_ren.txt").exists());
+    let removed = std::fs::remove_dir_all(root.join("modtree"));
+    rec(
+        lines,
+        "remove_all",
+        removed.map_or_else(|e| format!("err:{}", e.raw_os_error().unwrap_or(-1)), |()| "ok".into()),
+    );
 }
 
 // Non-Windows stubs keep `cargo build` happy elsewhere.

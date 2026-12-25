@@ -149,6 +149,17 @@ pub fn normalize_folded(raw: &str) -> Option<String> {
     normalize(raw).map(|s| fold(&s))
 }
 
+/// The part of the host path `raw` below `base`, compared ignoring case.
+fn rel_below(base: &Path, raw: &str) -> Option<String> {
+    let (norm, base) = (normalize(raw)?, normalize(&base.to_string_lossy())?);
+    let comps: Vec<&str> = components_of(&norm).collect();
+    let prefix: Vec<&str> = components_of(&base).collect();
+    if comps.len() < prefix.len() || comps.iter().zip(&prefix).any(|(a, b)| fold(a) != fold(b)) {
+        return None;
+    }
+    Some(comps[prefix.len()..].join("\\"))
+}
+
 /// Splits a folded normalized path string into path components.
 fn components_of(rel: &str) -> impl Iterator<Item = &str> {
     rel.split('\\').filter(|c| !c.is_empty())
@@ -222,6 +233,19 @@ impl Routes {
             }
         }
         Some(comps[self.root_comps.len()..].join("\\"))
+    }
+
+    /// Like [`Routes::rel_under_root`], for a path inside the overwrite
+    /// directory (e.g. what a captured handle reports about itself).
+    pub fn rel_in_overwrite(&self, raw: &str) -> Option<String> {
+        rel_below(&self.overwrite, raw)
+    }
+
+    /// `true` if the host path `raw` is in a layer or in the base directory,
+    /// which the view never changes.
+    pub fn is_protected(&self, raw: &str) -> bool {
+        self.rel_in_overwrite(raw).is_none()
+            && (self.rel_under_root(raw).is_some() || self.layers.iter().any(|l| rel_below(&l.dir, raw).is_some()))
     }
 
     /// The physical overwrite path for a folded relative path.

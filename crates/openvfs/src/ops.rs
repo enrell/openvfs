@@ -5,6 +5,7 @@
 
 use std::fmt;
 use std::io::{self, Read, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -107,20 +108,107 @@ pub fn copy_file(src_fs: &dyn FileSystem, src: &VPath, dst_fs: &dyn FileSystem, 
     if src_fs.metadata(src)?.is_dir() {
         return Err(VfsError::IsADirectory(src.clone()));
     }
+    if same_host_file(src_fs.host_location(src), dst_fs.host_location(dst)) {
+        return Err(VfsError::InvalidInput(msg::SAME_FILE));
+    }
     stream_copy(src_fs, src, dst_fs, dst)
 }
 
-/// Streams `src` into `dst` (created or truncated). No same-file check.
+/// `true` if both locations are known and name the same file or folder.
+pub(crate) fn same_host_file(a: Option<PathBuf>, b: Option<PathBuf>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if crate::physical::same_file(&a, &b))
+}
+
+/// `true` if both locations are known and `inner` is `outer` or inside it.
+pub(crate) fn host_contains(outer: Option<PathBuf>, inner: Option<PathBuf>) -> bool {
+    matches!((outer, inner), (Some(outer), Some(inner)) if inner.ancestors().any(|a| crate::physical::same_file(a, &outer)))
+}
+
+/// An unused-by-this-process name next to `path`, for staging its new contents.
+pub(crate) fn temp_sibling(path: &VPath, tag: &str) -> VPath {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    sibling(path, &format!("{}-{n}.openvfs-{tag}", std::process::id()))
+}
+
+/// `.name.suffix` next to `path`. The name is cut short, so that long names can
+/// still be replaced.
+fn sibling(path: &VPath, suffix: &str) -> VPath {
+    let name = path.file_name().unwrap_or("root");
+    let mut end = name.len().min(64);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    let parent = path.parent().unwrap_or_else(VPath::root);
+    parent.child(&format!(".{}.{suffix}", &name[..end]))
+}
+
+/// Writes what `reader` yields as the new contents of `dst`, creating it if
+/// needed. `dst` is never truncated: the bytes are staged next to it and moved
+/// into place, so a failure leaves it as it was, and `reader` may even be
+/// reading `dst` itself.
+pub(crate) fn replace_with<D>(reader: &mut dyn Read, dst_fs: &D, dst: &VPath) -> Result<u64>
+where
+    D: FileSystem + ?Sized,
+{
+    stage_and_replace(reader, dst_fs, dst, false)
+}
+
+/// [`replace_with`] for work that is run again after a failure: the staging
+/// name is the same every time, so the next run takes over what a dead disk or
+/// a killed process left behind. The caller keeps two runs from overlapping.
+pub(crate) fn replace_resumably<D>(reader: &mut dyn Read, dst_fs: &D, dst: &VPath) -> Result<u64>
+where
+    D: FileSystem + ?Sized,
+{
+    stage_and_replace(reader, dst_fs, dst, true)
+}
+
+fn stage_and_replace<D>(reader: &mut dyn Read, dst_fs: &D, dst: &VPath, resumable: bool) -> Result<u64>
+where
+    D: FileSystem + ?Sized,
+{
+    match dst_fs.metadata(dst) {
+        Ok(meta) if meta.is_dir() => return Err(VfsError::IsADirectory(dst.clone())),
+        Ok(_) | Err(VfsError::NotFound(_)) => {}
+        Err(e) => return Err(e),
+    }
+    let create = OpenOptions::new().write(true).create_new(true);
+    let mut left_over = resumable;
+    let (tmp, mut writer) = loop {
+        let tmp = if resumable { sibling(dst, "openvfs-commit") } else { temp_sibling(dst, "tmp") };
+        match dst_fs.open(&tmp, &create) {
+            Ok(writer) => break (tmp, writer),
+            Err(VfsError::AlreadyExists(_)) if left_over => {
+                left_over = false;
+                dst_fs.remove_file(&tmp).map_err(|e| e.with_path(dst))?;
+            }
+            // A name taken by an earlier process: the next one is free.
+            Err(VfsError::AlreadyExists(_)) if !resumable => {}
+            Err(e) => return Err(e.with_path(dst)),
+        }
+    };
+    let result = io::copy(reader, &mut writer)
+        .and_then(|copied| writer.flush().map(|()| copied))
+        .map_err(|e| VfsError::from_io(dst, e))
+        .and_then(|copied| {
+            drop(writer); // some hosts refuse to move an open file
+            dst_fs.replace_file(&tmp, dst).map(|()| copied)
+        });
+    if result.is_err() {
+        let _ = dst_fs.remove_file(&tmp); // best effort
+    }
+    result.map_err(|e| e.with_path(dst))
+}
+
+/// Streams `src` into `dst` (created or replaced). No same-file check.
 pub(crate) fn stream_copy<S, D>(src_fs: &S, src: &VPath, dst_fs: &D, dst: &VPath) -> Result<u64>
 where
     S: FileSystem + ?Sized,
     D: FileSystem + ?Sized,
 {
     let mut reader = src_fs.open(src, &OpenOptions::reading())?;
-    let mut writer = dst_fs.open(dst, &OpenOptions::writing())?;
-    let copied = io::copy(&mut reader, &mut writer).map_err(|e| VfsError::from_io(dst, e))?;
-    writer.flush().map_err(|e| VfsError::from_io(dst, e))?;
-    Ok(copied)
+    replace_with(&mut reader, dst_fs, dst)
 }
 
 /// Recursively copies a file or directory. Existing destination directories
@@ -129,7 +217,9 @@ pub fn copy_tree(src_fs: &dyn FileSystem, src: &VPath, dst_fs: &dyn FileSystem, 
     if src_fs.metadata(src)?.is_file() {
         return copy_file(src_fs, src, dst_fs, dst).map(drop);
     }
-    if std::ptr::addr_eq(src_fs, dst_fs) && dst.starts_with(src) {
+    if (std::ptr::addr_eq(src_fs, dst_fs) && dst.starts_with(src))
+        || host_contains(src_fs.host_location(src), dst_fs.host_location(dst))
+    {
         return Err(VfsError::InvalidInput(msg::INTO_ITSELF));
     }
     match dst_fs.create_dir(dst) {

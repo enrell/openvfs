@@ -12,6 +12,7 @@ mod common;
 mod api;
 mod concurrency;
 mod conformance;
+mod data_safety;
 mod differential;
 mod faults;
 mod memory;

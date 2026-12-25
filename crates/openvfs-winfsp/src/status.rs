@@ -78,7 +78,7 @@ pub fn status_of(err: &VfsError, ancestor: bool) -> NtStatus {
             }
         }
         VfsError::IsADirectory(_) => STATUS_FILE_IS_A_DIRECTORY,
-        VfsError::DirectoryNotEmpty(_) => STATUS_DIRECTORY_NOT_EMPTY,
+        VfsError::DirectoryNotEmpty(_) | VfsError::HiddenEntries(_) => STATUS_DIRECTORY_NOT_EMPTY,
         VfsError::ReadOnly(_) => STATUS_MEDIA_WRITE_PROTECTED,
         VfsError::PermissionDenied(_) | VfsError::PathEscapesRoot(_) => STATUS_ACCESS_DENIED,
         VfsError::StorageFull(_) => STATUS_DISK_FULL,

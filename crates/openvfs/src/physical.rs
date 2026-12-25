@@ -8,6 +8,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::error::{Result, VfsError};
 use crate::fs::{DirEntry, FileSystem, FileType, Metadata, Missing, OpenOptions, VfsFile, classify_missing, msg};
+use crate::ops;
 use crate::path::VPath;
 
 /// How [`PhysicalFs`] treats symbolic links (and, on Windows, junctions).
@@ -397,6 +398,22 @@ impl PhysicalFs {
         }
     }
 
+    /// `true` if anything under the host directory `dir` is left out of listings.
+    fn scan_hidden(&self, dir: &Path) -> io::Result<bool> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let listed = entry.file_name().to_str().is_some_and(|n| !n.contains('\\') && is_valid_component(n));
+            if !listed || self.entry_type(&entry).is_none() {
+                return Ok(true);
+            }
+            // Only real folders: a followed link is removed as a link and its target stays.
+            if entry.file_type()?.is_dir() && self.scan_hidden(&entry.path())? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The listing type of a host entry under the active policy, or `None` to hide it.
     fn entry_type(&self, entry: &fs::DirEntry) -> Option<FileType> {
         let mut file_type = entry.file_type().ok()?;
@@ -480,6 +497,30 @@ fn is_valid_windows_name(name: &str) -> bool {
 fn same_entry(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
+
+/// `true` if both host paths name one file or folder, by whatever route: the
+/// same entry, or (on Unix) hard links and bind mounts.
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(x), Ok(y)) = (fs::metadata(a), fs::metadata(b)) {
+            return x.dev() == y.dev() && x.ino() == y.ino();
+        }
+    }
+    same_entry(a, b)
+}
+
+/// Carries the owner of `from` over to `to` when the host allows it.
+#[cfg(unix)]
+fn keep_owner(from: &fs::Metadata, to: &Path) {
+    use std::os::unix::fs::{MetadataExt, chown};
+    // Only a privileged process can give a file away; nobody else needs to.
+    let _ = chown(to, Some(from.uid()), Some(from.gid()));
+}
+
+#[cfg(not(unix))]
+fn keep_owner(_from: &fs::Metadata, _to: &Path) {}
 
 impl FileSystem for PhysicalFs {
     fn metadata(&self, path: &VPath) -> Result<Metadata> {
@@ -585,11 +626,83 @@ impl FileSystem for PhysicalFs {
             Ok(_) | Err(VfsError::NotFound(_)) => {}
             Err(e) => return Err(e),
         }
-        let dst = self.host_path(to)?;
-        if same_entry(&src, &dst) {
-            return Err(VfsError::InvalidInput(msg::SAME_FILE)); // never truncate the source
+        let mut dst = self.host_path(to)?;
+        if same_file(&src, &dst) {
+            return Err(VfsError::InvalidInput(msg::SAME_FILE)); // copying a file onto itself
         }
-        fs::copy(&src, &dst).map_err(|e| self.host_err(to, e))
+        // Through a followed link, the file it points to is replaced, not the link.
+        let followed = self.symlinks == Symlinks::FollowWithinRoot && dst.is_symlink() && dst.exists();
+        if followed {
+            dst = dst.canonicalize().map_err(|e| self.host_err(to, e))?;
+        }
+        match dst.symlink_metadata() {
+            Ok(meta) if meta.permissions().readonly() && !meta.file_type().is_symlink() => {
+                return Err(VfsError::PermissionDenied(to.clone()));
+            }
+            Ok(meta) if !meta.is_file() && !meta.file_type().is_symlink() => {
+                return Err(VfsError::PermissionDenied(to.clone())); // a device, socket or FIFO
+            }
+            _ => {}
+        }
+        // Staged next to the destination and moved into place, so a failure leaves it alone.
+        let staged = loop {
+            let name = ops::temp_sibling(to, "tmp");
+            let staged = dst.with_file_name(name.file_name().unwrap_or_default());
+            if staged.symlink_metadata().is_err() {
+                break staged;
+            }
+        };
+        let result = fs::copy(&src, &staged).and_then(|copied| fs::rename(&staged, &dst).map(|()| copied));
+        if result.is_err() {
+            let _ = fs::remove_file(&staged); // best effort
+        }
+        result.map_err(|e| self.host_err(to, e))
+    }
+
+    fn replace_file(&self, staged: &VPath, target: &VPath) -> Result<()> {
+        self.writable(target)?;
+        let (staged_host, _) = self.stat(staged)?;
+        let dst = match self.stat(target) {
+            Ok((host, meta)) => {
+                if meta.is_dir() {
+                    return Err(VfsError::IsADirectory(target.clone()));
+                }
+                // Through a followed link, the file it points to is replaced, not the link.
+                let host = match self.symlinks {
+                    Symlinks::Deny => host,
+                    Symlinks::FollowWithinRoot => host.canonicalize().map_err(|e| self.host_err(target, e))?,
+                };
+                let old = fs::metadata(&host).map_err(|e| self.host_err(target, e))?;
+                if old.permissions().readonly() {
+                    return Err(VfsError::PermissionDenied(target.clone()));
+                }
+                keep_owner(&old, &staged_host);
+                fs::set_permissions(&staged_host, old.permissions()).map_err(|e| self.host_err(target, e))?;
+                host
+            }
+            Err(VfsError::NotFound(_)) => {
+                self.require_parent_dir(target)?;
+                let host = self.host_path(target)?;
+                if host.symlink_metadata().is_ok() {
+                    return Err(VfsError::PermissionDenied(target.clone())); // a device, socket or FIFO
+                }
+                host
+            }
+            Err(e) => return Err(e),
+        };
+        fs::rename(&staged_host, &dst).map_err(|e| self.host_err(target, e))
+    }
+
+    fn has_hidden_entries(&self, path: &VPath) -> Result<bool> {
+        let (host, meta) = self.stat(path)?;
+        if !meta.is_dir() {
+            return Ok(false);
+        }
+        self.scan_hidden(&host).map_err(|e| self.host_err(path, e))
+    }
+
+    fn host_location(&self, path: &VPath) -> Option<PathBuf> {
+        self.host_path(path).ok()
     }
 
     fn open(&self, path: &VPath, options: &OpenOptions) -> Result<Box<dyn VfsFile>> {

@@ -95,11 +95,14 @@ but names created in the overwrite layer keep the casing the app used.
 | `FindFirstFile*`/`FindNextFile*` | Fully synthesized listing: merged names + `.`/`..`, wildcard match (DOS quirks approximated), attributes/sizes/times of the *winning* file. Nonexistent dir → `ERROR_PATH_NOT_FOUND`; no matches → `ERROR_FILE_NOT_FOUND`. |
 | `GetFileAttributes*` | Attributes of the winning file. Missing → `INVALID_FILE_ATTRIBUTES` + `ERROR_FILE_NOT_FOUND`. |
 | `SetFileAttributes` | Applied to overwrite copy; lower-layer files are copied up first. |
-| `MoveFile*` within root | Rename in overwrite if already there; otherwise copy winner → overwrite destination + whiteout the source. |
-| `MoveFile*` root → outside | Content copied out, source whited out (appears moved-away). |
+| `MoveFile*` within root | Rename in overwrite if already there; otherwise the merged view of the source (a folder with every layer's content) is copied beside the destination, renamed into place, and only then is the source whited out. A move that fails changes neither end. |
+| `MoveFile*` root → outside | Same staging, outside the root; then the source is whited out (appears moved-away). |
 | `MoveFile*` outside → root | Real move into `overwrite/`, then visible in the view. |
 | `CopyFile*` | Source resolved through the view; destination in root lands in `overwrite/`. `fail_if_exists` honored against the merged view. |
 | `FILE_FLAG_DELETE_ON_CLOSE` | Copies the winner up (so the open succeeds), whites out lowers; the overwrite copy dies on close. |
+| Open with delete access (`DELETE`, `FILE_DELETE_CHILD`, `GENERIC_ALL`, `MAXIMUM_ALLOWED`) | A lower-layer file is copied into `overwrite/` first, so the handle never points at a layer; the copy stays even if nothing is deleted. For a folder a lower layer provides → `ERROR_ACCESS_DENIED`. |
+| `SetFileInformationByHandle` (disposition, rename) | Applies to the overwrite copy; a delete or rename also whites out what lower layers provide. |
+| `NtCreateFile` / `NtOpenFile` relative to a folder handle, asking to delete | `STATUS_ACCESS_DENIED` when that folder is in a layer or the base (e.g. `std::fs::remove_dir_all` on a mod folder). |
 | Drive-relative paths (`C:foo`), `\\.\` device paths, paths outside the root | Passed through untouched. |
 | Everything when `OPENVFS_HOOK_CONFIG` is unset/invalid | Nothing is hooked; the process is unaffected. |
 
@@ -126,7 +129,9 @@ deduped by resolved address):
 | `CopyFileEx*`, `MoveFileWithProgress*`, `CopyFile2`, `CreateFileTransacted*`, `MoveFileTransacted*` | ⬜ future — pass through today |
 | `GetFileAttributesTransacted*`, `FindFirstFileExA`, `FindFirstStreamW`, `FindFirstFileNameW`, `GetFileInformationByHandle*`, `GetFinalPathNameByHandle*`, `GetFullPathName*` | ⬜ future — **not** hooked; handles/paths may show real locations |
 | `ReadDirectoryChangesW`, `FindFirstChangeNotification*` | ⬜ future — watchers see real dirs only |
-| `NtCreateFile`, `NtOpenFile`, `NtQueryDirectoryFile`, `NtQueryFullAttributesFile`, `NtDeleteFile`, `NtSetInformationFile`, `NtReadFile` (virtualized reads) | ⬜ tier-2 — ntapi hooking is the next big coverage win |
+| `SetFileInformationByHandle` | ✅ hooked (delete disposition and rename) |
+| `NtCreateFile`, `NtOpenFile` | 🟡 only to deny handle-relative deletes in layers and base; absolute NT paths and reads are not redirected |
+| `NtQueryDirectoryFile`, `NtQueryFullAttributesFile`, `NtDeleteFile`, `NtSetInformationFile`, `NtReadFile` (virtualized reads) | ⬜ tier-2 — ntapi hooking is the next big coverage win |
 | `GetOverlappedResult` / IOCP reads | ⬜ future — async opens are redirected but completion plumbing isn't virtualized specially |
 | 32-bit (`i686`) targets | ⬜ out of scope — `ilhook` supports x86, so the engine is portable, but the crate is `x86_64`-gated |
 | Child process spawn (`CreateProcessW/A`, `CreateProcessAsUserW`, `ShellExecute*`) | ⬜ future — documented propagation plan below |
@@ -141,6 +146,9 @@ deduped by resolved address):
   the system ANSI codepage.
 - **Wildcards inside directory components** of a pattern resolve to nothing
   (Windows rejects those anyway).
+- **Layer protection is not complete**: an NT caller using absolute paths, a handle-relative open that
+  overwrites content without asking to delete, and the APIs listed above as not hooked can still change a layer
+  or the base folder. Verified under Wine; not yet on Windows.
 - **`MoveFileW` rename of a whited-out source into existence** and
   cross-`MOVEFILE_DELAY_UNTIL_REBOOT` semantics are approximations.
 - **`GetFullPathName`/`GetFinalPathNameByHandle`** are not virtualized, so a

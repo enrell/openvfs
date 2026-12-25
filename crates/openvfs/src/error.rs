@@ -33,6 +33,10 @@ pub enum VfsError {
     IsADirectory(VPath),
     /// The directory still has entries.
     DirectoryNotEmpty(VPath),
+    /// The directory holds entries the backend does not list (host symlinks,
+    /// special files, names that are not UTF-8). Moving or committing it would
+    /// destroy them, so nothing was done.
+    HiddenEntries(VPath),
     /// The backend (or mount) does not accept writes.
     ReadOnly(VPath),
     /// The host or a policy (e.g. [`crate::Symlinks::Deny`]) refuses access.
@@ -71,6 +75,7 @@ impl VfsError {
             | Self::NotADirectory(p)
             | Self::IsADirectory(p)
             | Self::DirectoryNotEmpty(p)
+            | Self::HiddenEntries(p)
             | Self::ReadOnly(p)
             | Self::PermissionDenied(p)
             | Self::StorageFull(p)
@@ -95,7 +100,7 @@ impl VfsError {
             Self::AlreadyExists(_) => io::ErrorKind::AlreadyExists,
             Self::NotADirectory(_) => io::ErrorKind::NotADirectory,
             Self::IsADirectory(_) => io::ErrorKind::IsADirectory,
-            Self::DirectoryNotEmpty(_) => io::ErrorKind::DirectoryNotEmpty,
+            Self::DirectoryNotEmpty(_) | Self::HiddenEntries(_) => io::ErrorKind::DirectoryNotEmpty,
             Self::ReadOnly(_) => io::ErrorKind::ReadOnlyFilesystem,
             Self::PermissionDenied(_) | Self::PathEscapesRoot(_) => io::ErrorKind::PermissionDenied,
             Self::StorageFull(_) => io::ErrorKind::StorageFull,
@@ -142,6 +147,7 @@ impl VfsError {
             Self::NotADirectory(p) => Self::NotADirectory(f(p)),
             Self::IsADirectory(p) => Self::IsADirectory(f(p)),
             Self::DirectoryNotEmpty(p) => Self::DirectoryNotEmpty(f(p)),
+            Self::HiddenEntries(p) => Self::HiddenEntries(f(p)),
             Self::ReadOnly(p) => Self::ReadOnly(f(p)),
             Self::PermissionDenied(p) => Self::PermissionDenied(f(p)),
             Self::StorageFull(p) => Self::StorageFull(f(p)),
@@ -161,6 +167,9 @@ impl fmt::Display for VfsError {
             Self::NotADirectory(p) => write!(f, "not a directory: {p}"),
             Self::IsADirectory(p) => write!(f, "is a directory: {p}"),
             Self::DirectoryNotEmpty(p) => write!(f, "directory not empty: {p}"),
+            Self::HiddenEntries(p) => {
+                write!(f, "folder holds entries that would be lost (symlinks, special files or unsupported names): {p}")
+            }
             Self::ReadOnly(p) => write!(f, "read-only file system: {p}"),
             Self::PermissionDenied(p) => write!(f, "permission denied: {p}"),
             Self::StorageFull(p) => write!(f, "no space left (quota or storage full): {p}"),

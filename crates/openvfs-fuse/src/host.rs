@@ -60,7 +60,7 @@ pub(crate) fn errno(e: &VfsError) -> Errno {
         VfsError::AlreadyExists(_) => Errno::EEXIST,
         VfsError::NotADirectory(_) => Errno::ENOTDIR,
         VfsError::IsADirectory(_) => Errno::EISDIR,
-        VfsError::DirectoryNotEmpty(_) => Errno::ENOTEMPTY,
+        VfsError::DirectoryNotEmpty(_) | VfsError::HiddenEntries(_) => Errno::ENOTEMPTY,
         VfsError::ReadOnly(_) => Errno::EROFS,
         VfsError::PermissionDenied(_) | VfsError::PathEscapesRoot(_) => Errno::EACCES,
         VfsError::StorageFull(_) => Errno::ENOSPC,
@@ -127,7 +127,8 @@ struct Overrides {
 /// An open file.
 struct OpenFile {
     ino: u64,
-    /// Opened with `O_APPEND`: every write goes to the end.
+    /// Opened with `O_APPEND`: every write goes to the end. The backend handle
+    /// is not in append mode, so that written-back pages can go where they belong.
     append: bool,
     state: Mutex<FileState>,
 }
@@ -136,6 +137,8 @@ struct FileState {
     file: Box<dyn VfsFile>,
     /// The backend handle accepts writes (it was opened, or reopened, for writing).
     writable: bool,
+    /// [`Host::epoch`] when `file` was opened.
+    epoch: u64,
 }
 
 /// One entry of a directory snapshot.
@@ -164,6 +167,10 @@ pub(crate) struct Host {
     /// Dropped by every change made through the mount.
     folded: RwLock<HashMap<VPath, Arc<HashMap<String, String>>>>,
     next_fh: AtomicU64,
+    /// Bumped when the bytes behind a path may have moved in the backend: a
+    /// layered one copies a file up when it is first opened for writing, and
+    /// moves a folder by copying it. Read handles older than that reopen.
+    epoch: AtomicU64,
 }
 
 impl Host {
@@ -183,6 +190,7 @@ impl Host {
             overrides: Mutex::new(HashMap::new()),
             folded: RwLock::new(HashMap::new()),
             next_fh: AtomicU64::new(1),
+            epoch: AtomicU64::new(0),
         }
     }
 
@@ -307,9 +315,9 @@ impl Host {
         read(&self.files).get(&fh).cloned().ok_or(Errno::EBADF)
     }
 
-    fn add_file(&self, ino: u64, append: bool, file: Box<dyn VfsFile>, writable: bool) -> u64 {
+    fn add_file(&self, ino: u64, append: bool, state: FileState) -> u64 {
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-        let of = OpenFile { ino, append, state: Mutex::new(FileState { file, writable }) };
+        let of = OpenFile { ino, append, state: Mutex::new(state) };
         write(&self.files).insert(fh, Arc::new(of));
         fh
     }
@@ -321,14 +329,31 @@ impl Host {
         }
         self.writable()?;
         let path = self.path_of(of.ino)?;
-        let options = if of.append {
-            OpenOptions::new().read(true).append(true)
-        } else {
-            OpenOptions::new().read(true).write(true)
-        };
+        let options = OpenOptions::new().read(true).write(true);
         st.file = self.fs.open(&path, &options).map_err(|e| errno(&e))?;
         st.writable = true;
+        st.epoch = self.moved();
         Ok(())
+    }
+
+    /// Records that bytes may have moved in the backend; returns the new epoch.
+    fn moved(&self) -> u64 {
+        self.epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Reopens a read handle that may still be looking where its file used to
+    /// be. A file that was unlinked has no path left, and keeps what it has.
+    fn refresh(&self, of: &OpenFile, st: &mut FileState) {
+        let now = self.epoch.load(Ordering::SeqCst);
+        if st.writable || st.epoch == now {
+            return;
+        }
+        if let Ok(path) = self.path_of(of.ino)
+            && let Ok(file) = self.fs.open(&path, &OpenOptions::reading())
+        {
+            st.file = file;
+        }
+        st.epoch = now;
     }
 
     fn do_open(&self, ino: u64, flags: i32) -> Result<(u64, FopenFlags), Errno> {
@@ -339,16 +364,19 @@ impl Host {
         if wants_write {
             self.writable()?;
         }
-        let (file, writable) = if wants_write && truncate {
+        let state = if wants_write && truncate {
             let options = OpenOptions::new().read(true).write(true).truncate(true);
-            (self.fs.open(&path, &options).map_err(|e| errno(&e))?, true)
+            let file = self.fs.open(&path, &options).map_err(|e| errno(&e))?;
+            FileState { file, writable: true, epoch: self.moved() }
         } else {
-            (self.fs.open(&path, &OpenOptions::reading()).map_err(|e| errno(&e))?, false)
+            let epoch = self.epoch.load(Ordering::SeqCst);
+            let file = self.fs.open(&path, &OpenOptions::reading()).map_err(|e| errno(&e))?;
+            FileState { file, writable: false, epoch }
         };
         if truncate {
             self.set_override(ino, |o| o.mtime = None);
         }
-        let fh = self.add_file(ino, append, file, writable);
+        let fh = self.add_file(ino, append, state);
         // Read-only opens keep the page cache: nothing changes a file behind
         // the kernel's back, every write comes through this mount.
         let open_flags = if wants_write { FopenFlags::empty() } else { FopenFlags::FOPEN_KEEP_CACHE };
@@ -358,6 +386,7 @@ impl Host {
     fn do_read(&self, fh: u64, offset: u64, size: u32) -> Result<Vec<u8>, Errno> {
         let of = self.file(fh)?;
         let mut st = lock(&of.state);
+        self.refresh(&of, &mut st);
         st.file.seek(SeekFrom::Start(offset)).map_err(|e| io_errno(&e))?;
         let mut buf = vec![0u8; size as usize];
         let mut filled = 0;
@@ -373,13 +402,13 @@ impl Host {
         Ok(buf)
     }
 
-    fn do_write(&self, fh: u64, offset: u64, data: &[u8]) -> Result<u32, Errno> {
+    /// `cached` marks pages written back from a memory map: they carry their own offset.
+    fn do_write(&self, fh: u64, offset: u64, data: &[u8], cached: bool) -> Result<u32, Errno> {
         let of = self.file(fh)?;
         let mut st = lock(&of.state);
         self.make_writable(&of, &mut st)?;
-        if !of.append {
-            st.file.seek(SeekFrom::Start(offset)).map_err(|e| io_errno(&e))?;
-        }
+        let at = if of.append && !cached { SeekFrom::End(0) } else { SeekFrom::Start(offset) };
+        st.file.seek(at).map_err(|e| io_errno(&e))?;
         st.file.write_all(data).map_err(|e| io_errno(&e))?;
         drop(st);
         self.set_override(of.ino, |o| o.mtime = None);
@@ -398,6 +427,7 @@ impl Host {
             let path = self.path_of(ino)?;
             let mut file = self.fs.open(&path, &OpenOptions::new().write(true)).map_err(|e| errno(&e))?;
             file.set_len(size).map_err(|e| io_errno(&e))?;
+            self.moved();
         }
         self.set_override(ino, |o| o.mtime = None);
         Ok(())
@@ -494,7 +524,9 @@ impl Host {
         if new && perm != PERM && perm != 0o644 {
             self.set_override(ino, |o| o.perm = Some(perm));
         }
-        let fh = self.add_file(ino, append, file, true);
+        // Opening an existing file for writing may have copied it up.
+        let epoch = if new { self.epoch.load(Ordering::SeqCst) } else { self.moved() };
+        let fh = self.add_file(ino, append, FileState { file, writable: true, epoch });
         Ok((self.attr(ino, &meta), fh))
     }
 
@@ -515,6 +547,17 @@ impl Host {
         Ok(())
     }
 
+    /// After the folder `dir` moved: handles on files in it reopen before their
+    /// next read or write, since the backend may have copied them elsewhere.
+    fn reopen_below(&self, dir: &VPath) {
+        self.moved();
+        for of in read(&self.files).values() {
+            if self.path_of(of.ino).is_ok_and(|p| p.starts_with(dir)) {
+                lock(&of.state).writable = false;
+            }
+        }
+    }
+
     fn do_rename(
         &self,
         parent: u64,
@@ -530,7 +573,7 @@ impl Host {
         let (from_dir, to_dir) = (self.path_of(parent)?, self.path_of(newparent)?);
         let name = component(name).map_err(|_| Errno::ENOENT)?;
         let newname = component(newname)?;
-        let (from, _) = self.resolve(&from_dir, name)?.ok_or(Errno::ENOENT)?;
+        let (from, from_meta) = self.resolve(&from_dir, name)?.ok_or(Errno::ENOENT)?;
         let to = match self.resolve(&to_dir, newname)? {
             Some((existing, _)) => {
                 let same = {
@@ -551,6 +594,9 @@ impl Host {
         self.fs.rename(&from, &to).map_err(|e| errno(&e))?;
         self.changed();
         write(&self.nodes).rename(&from, &to);
+        if from_meta.is_dir() {
+            self.reopen_below(&to);
+        }
         Ok(())
     }
 }
@@ -699,12 +745,12 @@ impl fuser::Filesystem for Host {
         fh: FileHandle,
         offset: u64,
         data: &[u8],
-        _write_flags: WriteFlags,
+        write_flags: WriteFlags,
         _flags: OpenFlags,
         _lock_owner: Option<fuser::LockOwner>,
         reply: ReplyWrite,
     ) {
-        match self.do_write(fh.0, offset, data) {
+        match self.do_write(fh.0, offset, data, write_flags.contains(WriteFlags::FUSE_WRITE_CACHE)) {
             Ok(n) => reply.written(n),
             Err(e) => reply.error(e),
         }
