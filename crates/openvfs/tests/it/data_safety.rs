@@ -240,6 +240,59 @@ mod unix {
     }
 
     #[test]
+    fn an_overlay_does_not_delete_what_its_upper_folder_hides() {
+        let dir = TempDir::new("hidden-upper");
+        hidden_fixture(dir.path());
+        fs::create_dir(dir.path().join("empty")).unwrap();
+        symlink("../dir/f.txt", dir.path().join("empty/link")).unwrap();
+        let lower = MemoryFs::new();
+        populate(&lower, &tree(&[("/dir/", ""), ("/dir/below", "x")]));
+        let overlay = Vfs::new(OverlayFs::new(PhysicalFs::new(dir.path()).unwrap(), lower));
+
+        assert!(matches!(overlay.remove_dir("/empty"), Err(VfsError::DirectoryNotEmpty(path)) if path == p("/empty")));
+        assert!(dir.path().join("empty/link").symlink_metadata().is_ok());
+        assert!(matches!(overlay.rename("/dir", "/moved"), Err(VfsError::HiddenEntries(path)) if path == p("/dir")));
+        assert_untouched(dir.path());
+        assert!(!overlay.exists("/moved"));
+
+        // A folder of the upper alone is moved as it is, links included.
+        overlay.rename("/empty", "/kept").unwrap();
+        assert!(dir.path().join("kept/link").symlink_metadata().is_ok());
+        fs::remove_file(dir.path().join("dir/link")).unwrap();
+        overlay.rename("/dir", "/moved").unwrap();
+        assert_eq!(listed(overlay.backend().as_ref(), "/moved"), ["below", "f.txt"]);
+    }
+
+    #[test]
+    fn moving_a_followed_link_onto_its_target_keeps_the_file() {
+        let dir = TempDir::new("link-onto-target");
+        fs::create_dir(dir.path().join("folder")).unwrap();
+        fs::write(dir.path().join("real"), "precious").unwrap();
+        symlink("real", dir.path().join("link")).unwrap();
+        symlink("link", dir.path().join("link2")).unwrap();
+        symlink("folder", dir.path().join("to-folder")).unwrap();
+        let disk = PhysicalFs::builder(dir.path()).symlinks(Symlinks::FollowWithinRoot).build().unwrap();
+        let vfs = Vfs::new(disk);
+
+        let mut moves = vec![("/link", "/real"), ("/link2", "/link"), ("/link2", "/real")];
+        // A case variant that is a link, where the host can have one.
+        if symlink("real", dir.path().join("REAL")).is_ok() {
+            moves.push(("/REAL", "/real"));
+        }
+        for (from, to) in moves {
+            assert!(matches!(vfs.rename(from, to), Err(VfsError::InvalidInput(_))), "{from} -> {to}");
+            assert_eq!(vfs.read_to_string("/real").unwrap(), "precious", "{from} -> {to}");
+            assert_eq!(vfs.read_to_string(from).unwrap(), "precious", "{from} -> {to}");
+        }
+        assert!(matches!(vfs.rename("/to-folder", "/folder"), Err(VfsError::AlreadyExists(_))));
+        // The other way round, and under a new name, nothing is lost.
+        vfs.rename("/link", "/renamed").unwrap();
+        vfs.rename("/real", "/renamed").unwrap();
+        assert_eq!(fs::read_to_string(dir.path().join("renamed")).unwrap(), "precious");
+        assert!(!dir.path().join("renamed").is_symlink());
+    }
+
+    #[test]
     fn copying_onto_a_hard_link_of_the_file_keeps_it() {
         let (a, b) = (TempDir::new("link-a"), TempDir::new("link-b"));
         fs::write(a.path().join("x"), "precious").unwrap();
@@ -303,4 +356,173 @@ fn a_folder_is_not_copied_into_itself_under_another_name() {
             assert_eq!(listed(vfs.backend().as_ref(), from), ["f"]);
         }
     });
+}
+
+#[test]
+fn one_backend_mounted_through_wrappers_is_one_backend() {
+    common::within(std::time::Duration::from_secs(20), || {
+        let shared = Arc::new(MemoryFs::new());
+        let nested = MountFs::new();
+        nested.mount("/", shared.clone()).unwrap();
+        let mounts = MountFs::new();
+        mounts.mount("/a", shared.clone()).unwrap(); // each clone of the `Arc` is wrapped anew
+        mounts.mount("/b", shared.clone()).unwrap();
+        mounts.mount("/folded", CaseFoldFs::new(shared.clone())).unwrap();
+        mounts.mount("/nested", nested).unwrap();
+        mounts.mount("/over", OverlayFs::new(shared.clone(), MemoryFs::new())).unwrap();
+        let vfs = Vfs::new(mounts);
+        vfs.create_dir("/a/d").unwrap();
+        vfs.write("/a/d/f", "precious").unwrap();
+
+        for other in ["/b", "/folded", "/nested", "/over"] {
+            for (from, to) in [("/a", other), (other, "/a")] {
+                assert!(matches!(vfs.copy(format!("{from}/d/f"), format!("{to}/d/f")), Err(VfsError::InvalidInput(_))));
+                vfs.rename(format!("{from}/d/f"), format!("{to}/d/f")).unwrap();
+                vfs.rename(format!("{from}/d"), format!("{to}/d")).unwrap();
+                let (dir, inside) = (format!("{from}/d"), format!("{to}/d/sub"));
+                assert!(matches!(vfs.copy_dir_all(&dir, &inside), Err(VfsError::InvalidInput(_))), "{dir} -> {inside}");
+                assert!(matches!(vfs.rename(&dir, &inside), Err(VfsError::InvalidInput(_))), "{dir} -> {inside}");
+                assert_eq!(vfs.read_to_string("/a/d/f").unwrap(), "precious", "{from} -> {to}");
+                assert_eq!(listed(&*shared, "/d"), ["f"], "{from} -> {to}");
+            }
+            // A different name is still a move.
+            vfs.rename("/a/d/f", format!("{other}/moved")).unwrap();
+            vfs.rename(format!("{other}/moved"), "/a/d/f").unwrap();
+            assert_eq!(read(&*shared, "/d/f"), "precious", "{other}");
+            assert_eq!(listed(&*shared, "/"), ["d"], "{other}");
+        }
+        assert!(matches!(
+            ops::copy_file(&*shared, &p("/d/f"), &ReadOnlyFs::new(shared.clone()), &p("/d/f")),
+            Err(VfsError::InvalidInput(_))
+        ));
+    });
+}
+
+#[test]
+fn moving_out_of_a_read_only_mount_changes_nothing() {
+    let source = MemoryFs::new();
+    populate(&source, &tree(&[("/f", "new"), ("/d/", ""), ("/d/g", "g")]));
+    let source: Arc<dyn FileSystem> = Arc::new(source);
+    let inner = MountFs::new();
+    inner.mount("/ro", ReadOnlyFs::new(source.clone())).unwrap();
+    let mounts = MountFs::new();
+    mounts.mount("/ro", ReadOnlyFs::new(source.clone())).unwrap();
+    mounts.mount("/nested", inner).unwrap();
+    mounts.mount("/over", OverlayFs::new(ReadOnlyFs::new(MemoryFs::new()), source)).unwrap();
+    mounts.mount("/rw", MemoryFs::new()).unwrap();
+    let vfs = Vfs::new(mounts);
+    vfs.write("/rw/f", "precious").unwrap();
+
+    for from in ["/ro", "/nested/ro", "/over"] {
+        let file = format!("{from}/f");
+        assert!(matches!(vfs.rename(&file, "/rw/f"), Err(VfsError::ReadOnly(path)) if path == p(&file)), "{from}");
+        assert!(matches!(vfs.rename(format!("{from}/d"), "/rw/d"), Err(VfsError::ReadOnly(_))), "{from}");
+        assert_eq!(vfs.read_to_string("/rw/f").unwrap(), "precious", "{from}");
+        assert_eq!(listed(vfs.backend().as_ref(), "/rw"), ["f"], "{from}");
+    }
+}
+
+#[test]
+fn an_overlay_sees_what_its_commit_wrote_to_a_cached_layer() {
+    let dir = TempDir::new("cached-lower");
+    std::fs::write(dir.path().join("log"), "one\n").unwrap();
+    // The lower remembers its lookups; the commit goes through another instance.
+    let target = PhysicalFs::new(dir.path()).unwrap();
+    for wrap in 0..4 {
+        let lower = PhysicalFs::read_only(dir.path()).unwrap();
+        let lower: Arc<dyn FileSystem> = match wrap {
+            0 => Arc::new(lower),
+            1 => Arc::new(ReadOnlyFs::new(lower)),
+            2 => Arc::new(CaseFoldFs::new(lower)),
+            _ => {
+                let mounts = MountFs::new();
+                mounts.mount("/", lower).unwrap();
+                Arc::new(mounts)
+            }
+        };
+        let overlay = Arc::new(OverlayFs::with_layers(Arc::new(MemoryFs::new()), vec![lower]));
+        let vfs = Vfs::from_arc(overlay.clone());
+        let new = format!("/new{wrap}");
+        assert!(!vfs.exists(&new)); // now remembered as missing
+        vfs.write(&new, "first\n").unwrap();
+        overlay.commit(&target).unwrap();
+        overlay.reset().unwrap();
+
+        assert_eq!(vfs.read_to_string(&new).unwrap(), "first\n", "wrapper {wrap}");
+        vfs.append(&new, "second\n").unwrap();
+        assert_eq!(shown(&overlay.changes().unwrap()), [format!("M {new}")], "wrapper {wrap}");
+        overlay.commit(&target).unwrap();
+        assert_eq!(read(&target, &new), "first\nsecond\n", "wrapper {wrap}");
+        assert!(listed(&*overlay, "/").contains(&format!("new{wrap}")), "wrapper {wrap}");
+    }
+}
+
+/// A case-sensitive layer that holds names a case-insensitive view cannot tell apart.
+fn twins() -> Tree {
+    tree(&[
+        ("/Readme", "first"),
+        ("/readme", "second"),
+        ("/dir/", ""),
+        ("/dir/Data/", ""),
+        ("/dir/Data/a", "a"),
+        ("/dir/data/", ""),
+        ("/dir/data/b", "b"),
+        ("/plain", "plain"),
+    ])
+}
+
+#[test]
+fn a_change_to_one_of_two_names_that_differ_in_case_is_refused() {
+    let lower: Arc<dyn FileSystem> = Arc::new(MemoryFs::new());
+    populate(&*lower, &twins());
+    let (overlay, vfs) = folding_overlay(&lower);
+    let ambiguous = |r: openvfs::Result<()>, what: &str| {
+        assert!(matches!(r, Err(VfsError::AmbiguousCase(_))), "{what}: {r:?}");
+    };
+    for path in ["/readme", "/Readme", "/README"] {
+        ambiguous(vfs.write(path, "x"), "write");
+        ambiguous(vfs.append(path, "x"), "append");
+        ambiguous(vfs.write_atomic(path, "x"), "write_atomic");
+        ambiguous(vfs.remove_file(path), "remove_file");
+        ambiguous(vfs.rename(path, "/elsewhere"), "rename from");
+        ambiguous(vfs.rename("/plain", path), "rename to");
+        ambiguous(vfs.rename(path, "/ReadMe"), "respell");
+        ambiguous(vfs.copy("/plain", path).map(drop), "copy to");
+    }
+    ambiguous(vfs.remove_dir_all("/dir/data"), "remove_dir_all");
+    ambiguous(vfs.rename("/dir/Data", "/dir/new"), "rename folder");
+    ambiguous(vfs.rename("/dir", "/new"), "rename a folder that holds twins");
+    ambiguous(vfs.rename("/dir", "/DIR"), "respell a folder that holds twins");
+    assert!(overlay.changes().unwrap().is_empty());
+
+    // Each is still readable by its name, and what has only one spelling can be changed.
+    assert_eq!(read(&*overlay, "/Readme"), "first");
+    assert_eq!(read(&*overlay, "/readme"), "second");
+    vfs.write("/PLAIN", "edited").unwrap();
+    vfs.remove_file("/dir/data/b").unwrap();
+    overlay.commit(&*lower).unwrap();
+    let mut expected = twins();
+    expected.extend(tree(&[("/plain", "edited")]));
+    expected.remove("/dir/data/b");
+    assert_trees_eq(&expected, &snapshot(&*lower), "after commit");
+
+    // Removing the folder above them concerns both, so nothing is ambiguous.
+    vfs.remove_dir_all("/dir").unwrap();
+    assert_eq!(listed(&*overlay, "/"), ["Readme", "plain", "readme"]);
+}
+
+#[test]
+fn a_commit_that_would_change_both_twins_is_refused() {
+    let lower: Arc<dyn FileSystem> = Arc::new(MemoryFs::new());
+    populate(&*lower, &twins());
+    // Not made through the overlay, so it had no say: a kept upper layer and a replayed whiteout.
+    let upper = MemoryFs::new();
+    populate(&upper, &tree(&[("/readme", "edited")]));
+    let edited = OverlayFs::new(upper, lower.clone()).case_insensitive(true);
+    let removed = OverlayFs::new(MemoryFs::new(), lower.clone()).case_insensitive(true);
+    removed.hide(&p("/Readme"));
+    for overlay in [edited, removed] {
+        assert!(matches!(overlay.commit(&*lower), Err(VfsError::AmbiguousCase(_))));
+        assert_trees_eq(&twins(), &snapshot(&*lower), "refused commit");
+    }
 }

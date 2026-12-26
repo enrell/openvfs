@@ -1,7 +1,7 @@
 //! A wrapper that turns any backend read-only.
 
 use crate::error::{Result, VfsError};
-use crate::fs::{DirEntry, FileSystem, Metadata, OpenOptions, VfsFile};
+use crate::fs::{DirEntry, EntryId, FileSystem, Metadata, OpenOptions, VfsFile};
 use crate::path::VPath;
 
 /// Forwards reads to the wrapped backend and rejects every write with
@@ -85,6 +85,14 @@ impl<F: FileSystem> FileSystem for ReadOnlyFs<F> {
 
     fn host_location(&self, path: &VPath) -> Option<std::path::PathBuf> {
         self.inner.host_location(path)
+    }
+
+    fn entry_id(&self, path: &VPath) -> EntryId {
+        self.inner.entry_id(path)
+    }
+
+    fn refresh(&self) {
+        self.inner.refresh();
     }
 
     fn is_same_entry(&self, a: &VPath, b: &VPath) -> bool {

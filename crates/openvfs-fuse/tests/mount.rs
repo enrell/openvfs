@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use openvfs::{CaseFoldFs, FileSystem, OverlayFs, PhysicalFs};
+use openvfs::{
+    CaseFoldFs, DirEntry, FileSystem, MemoryFs, Metadata, OpenOptions, OverlayFs, PhysicalFs, VPath, VfsError, VfsFile,
+};
 use openvfs_fuse::{Error, Mount, MountOptions};
 
 /// A temporary folder removed on drop.
@@ -289,6 +291,81 @@ fn a_reader_opened_before_a_copy_up_sees_the_writes() {
     writer.write_all(b"2").unwrap();
     drop(writer);
     assert!(fs::read_to_string(view.join("dir2/moved")).unwrap().starts_with("12a"));
+}
+
+/// A read-only layer that takes its time to open a file.
+struct SlowOpens(MemoryFs);
+
+impl FileSystem for SlowOpens {
+    fn metadata(&self, path: &VPath) -> openvfs::Result<Metadata> {
+        self.0.metadata(path)
+    }
+    fn read_dir(&self, path: &VPath) -> openvfs::Result<Vec<DirEntry>> {
+        self.0.read_dir(path)
+    }
+    fn create_dir(&self, path: &VPath) -> openvfs::Result<()> {
+        Err(VfsError::ReadOnly(path.clone()))
+    }
+    fn remove_file(&self, path: &VPath) -> openvfs::Result<()> {
+        Err(VfsError::ReadOnly(path.clone()))
+    }
+    fn remove_dir(&self, path: &VPath) -> openvfs::Result<()> {
+        Err(VfsError::ReadOnly(path.clone()))
+    }
+    fn rename(&self, from: &VPath, _to: &VPath) -> openvfs::Result<()> {
+        Err(VfsError::ReadOnly(from.clone()))
+    }
+    fn open(&self, path: &VPath, options: &OpenOptions) -> openvfs::Result<Box<dyn VfsFile>> {
+        std::thread::sleep(Duration::from_millis(30));
+        self.0.open(path, options)
+    }
+}
+
+#[test]
+fn writes_made_while_their_folder_moves_are_kept() {
+    use std::os::unix::fs::FileExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    if !fuse() {
+        return;
+    }
+    let lower = MemoryFs::new();
+    lower.create_dir(&VPath::new("/d").unwrap()).unwrap();
+    // The log is copied first; the others keep the rename busy for a while.
+    for name in std::iter::once("a.log".to_owned()).chain((0..10).map(|i| format!("b{i}"))) {
+        let path = VPath::new(format!("/d/{name}")).unwrap();
+        lower.open(&path, &OpenOptions::new().write(true).create(true)).unwrap().write_all(b"----\n").unwrap();
+    }
+    let point = Temp::new("moving-point");
+    let overlay = Arc::new(OverlayFs::new(MemoryFs::new(), SlowOpens(lower)));
+    let mount = Mount::mount_arc(overlay.clone(), point.path(), MountOptions::default()).unwrap();
+    let view = mount.mountpoint().to_path_buf();
+    let log = fs::OpenOptions::new().write(true).open(view.join("d/a.log")).unwrap();
+    log.write_all_at(b"0000\n", 0).unwrap();
+
+    let moved = AtomicBool::new(false);
+    let mut expected = String::from("0000\n");
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            fs::rename(view.join("d"), view.join("e")).unwrap();
+            moved.store(true, Ordering::SeqCst);
+        });
+        let mut after = 0;
+        while after < 3 {
+            after += u32::from(moved.load(Ordering::SeqCst));
+            let record = format!("{:04}\n", expected.len() / 5);
+            log.write_all_at(record.as_bytes(), expected.len() as u64).unwrap();
+            expected += &record;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    });
+    drop(log);
+    assert_eq!(fs::read_to_string(view.join("e/a.log")).unwrap(), expected);
+    mount.unmount().unwrap();
+    let mut kept = String::new();
+    let path = VPath::new("/e/a.log").unwrap();
+    overlay.open(&path, &OpenOptions::reading()).unwrap().read_to_string(&mut kept).unwrap();
+    assert_eq!(kept, expected);
 }
 
 #[test]

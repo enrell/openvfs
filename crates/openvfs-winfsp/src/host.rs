@@ -18,21 +18,21 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use openvfs::{FileSystem, Metadata, OpenOptions, VPath, VfsError, VfsFile};
 
 use crate::abi::{DirInfoBuf, FspFsctlFileInfo, FspFsctlVolumeInfo, allocation_size};
-use crate::attrs::{self, AttrMap};
+use crate::attrs::{self, AttrMap, Attrs};
 use crate::options::MountOptions;
 use crate::pathx::{WinPath, entry_key, fold, fold_path, win_to_vpath};
 use crate::security::permissive_security_descriptor;
 use crate::status::{NtStatus, status_of, status_of_io};
 use crate::status::{
-    STATUS_ACCESS_DENIED, STATUS_CANNOT_DELETE, STATUS_DIRECTORY_NOT_EMPTY, STATUS_FILE_IS_A_DIRECTORY,
-    STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_MEDIA_WRITE_PROTECTED,
-    STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND,
-    STATUS_OBJECT_PATH_NOT_FOUND,
+    STATUS_ACCESS_DENIED, STATUS_CANNOT_DELETE, STATUS_DIRECTORY_NOT_EMPTY, STATUS_FILE_DELETED,
+    STATUS_FILE_IS_A_DIRECTORY, STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
+    STATUS_MEDIA_WRITE_PROTECTED, STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID,
+    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
 };
 
 // NT-specific access bits that appear in `GrantedAccess` (winternl values).
@@ -67,16 +67,10 @@ pub const MAX_COMPONENT_LEN: usize = 255;
 
 /// An open instance ("file descriptor" role — see module docs).
 pub struct Handle {
-    /// The resolved, real-cased virtual path. Interior-mutable so `rename`
-    /// (which changes the file's path) can keep the handle pointing at the
-    /// file — matching the Windows semantics that handles follow the file.
-    pub path: RwLock<VPath>,
+    /// What a rename or a delete through *another* handle may have to change.
+    opened: Arc<Opened>,
     /// `true` for directory handles (no `VfsFile` behind them).
     pub is_dir: bool,
-    /// The backend file handle, when this descriptor carries I/O access.
-    /// `None` for directories and for metadata-only opens (e.g. a handle with
-    /// only `FILE_READ_ATTRIBUTES`/`DELETE` rights).
-    pub file: Option<Mutex<Box<dyn VfsFile>>>,
     /// All writes go to EOF (`FILE_APPEND_DATA`-only opens).
     pub append: bool,
     /// The listing a directory scan is paging through. The kernel asks for a directory a few
@@ -84,6 +78,21 @@ pub struct Handle {
     /// directory again for every request makes a scan quadratic. A scan builds this when it starts
     /// (no marker) and every later page searches it.
     listing: Mutex<Option<Arc<Vec<Listed>>>>,
+}
+
+/// The part of a [`Handle`] that the host keeps track of. The driver lets one
+/// handle rename or delete a file that others have open, and tells nobody else.
+struct Opened {
+    /// The resolved, real-cased virtual path, which follows the file as it (or a
+    /// folder above it) is renamed through any handle. `None` once the file was
+    /// deleted or replaced: whatever is at its path now is another file.
+    path: RwLock<Option<VPath>>,
+    /// The backend file handle, when this descriptor carries I/O access.
+    /// `None` for directories and for metadata-only opens (e.g. a handle with
+    /// only `FILE_READ_ATTRIBUTES`/`DELETE` rights).
+    file: Option<Mutex<Box<dyn VfsFile>>>,
+    /// How to open `file` again, after its folder moved.
+    reopen: OpenOptions,
 }
 
 /// One directory entry as a scan reports it.
@@ -95,9 +104,19 @@ struct Listed {
 }
 
 impl Handle {
-    /// The current resolved path (rename-aware).
-    fn path(&self) -> VPath {
-        read(&self.path).clone()
+    /// The current resolved path, or an error once the file is gone.
+    fn path(&self) -> Result<VPath, NtStatus> {
+        read(&self.opened.path).clone().ok_or(STATUS_FILE_DELETED)
+    }
+
+    /// The current path, for the log.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn shown_path(&self) -> String {
+        self.path().map_or_else(|_| "?".to_owned(), |p| p.to_string())
+    }
+
+    fn file(&self) -> Option<&Mutex<Box<dyn VfsFile>>> {
+        self.opened.file.as_ref()
     }
 }
 
@@ -117,6 +136,13 @@ pub struct Host {
     fold_cache: RwLock<HashMap<String, VPath>>,
     /// Live handle pointers (as `usize`) so unmount can reclaim leaked ones.
     live_handles: Mutex<HashSet<usize>>,
+    /// Every open handle's shared part, for `rename` and `cleanup` to find.
+    opened: Mutex<Vec<Weak<Opened>>>,
+    /// Held for writing while a rename runs, until every open handle knows its
+    /// new path; for reading by every other callback that uses a path, or that
+    /// changes a file the rename of a folder may be copying (as an overlay
+    /// does). Never taken twice at once, and before any other lock.
+    paths: RwLock<()>,
     /// The permissive self-relative security descriptor we report.
     security: Vec<u8>,
     /// Set by `DispatcherStopped`.
@@ -139,6 +165,8 @@ impl Host {
             attrs: AttrMap::new(epoch),
             fold_cache: RwLock::new(HashMap::new()),
             live_handles: Mutex::new(HashSet::new()),
+            opened: Mutex::new(Vec::new()),
+            paths: RwLock::new(()),
             security: permissive_security_descriptor(),
             stopped: AtomicBool::new(false),
             fs,
@@ -269,7 +297,10 @@ impl Host {
     /// Builds the `FSP_FSCTL_FILE_INFO` for `path` — backend metadata merged
     /// with the session attribute side-map.
     fn file_info(&self, path: &VPath, meta: &Metadata) -> FspFsctlFileInfo {
-        let a = self.attrs.get_or_fill(path, meta);
+        self.info_with(&self.attrs.get_or_fill(path, meta), meta)
+    }
+
+    fn info_with(&self, a: &Attrs, meta: &Metadata) -> FspFsctlFileInfo {
         let mut fa = a.attributes & !attrs::FILE_ATTRIBUTE_DIRECTORY;
         if meta.is_dir() {
             fa |= attrs::FILE_ATTRIBUTE_DIRECTORY;
@@ -367,12 +398,76 @@ impl Host {
     }
 
     fn make_handle(&self, path: VPath, is_dir: bool, file: Option<Mutex<Box<dyn VfsFile>>>, granted: u32) -> Handle {
+        let reopen = Self::open_options(granted, false);
+        let opened = Arc::new(Opened { path: RwLock::new(Some(path)), file, reopen });
+        let mut all = lock(&self.opened);
+        // Closed handles leave their entry behind; dropping those only when the
+        // list is about to grow keeps opening a file cheap.
+        if all.len() == all.capacity() {
+            all.retain(|o| o.strong_count() > 0);
+        }
+        all.push(Arc::downgrade(&opened));
+        drop(all);
         Handle {
-            path: RwLock::new(path),
+            opened,
             is_dir,
-            file,
             append: granted & FILE_APPEND_DATA != 0 && granted & (FILE_WRITE_DATA | FILE_READ_DATA) == 0,
             listing: Mutex::new(None),
+        }
+    }
+
+    /// The path and metadata of an open file. One that has no path any more, but
+    /// is still open for I/O, is described by its handle.
+    fn open_meta(&self, h: &Handle) -> Result<(Option<VPath>, Metadata), NtStatus> {
+        let found = h.path().and_then(|path| self.metadata(&path).map(|meta| (Some(path), meta)));
+        match (found, h.file()) {
+            (Ok(found), _) => Ok(found),
+            (Err(status), None) => Err(status),
+            (Err(_), Some(file)) => {
+                let len = lock(file).seek(SeekFrom::End(0)).map_err(|e| status_of_io(e.kind()))?;
+                Ok((None, Metadata::file(len)))
+            }
+        }
+    }
+
+    /// [`Self::open_meta`] as the information to report, after applying `change`
+    /// to the stored attributes.
+    fn open_info(&self, h: &Handle, change: impl FnOnce(&mut Attrs)) -> Result<FspFsctlFileInfo, NtStatus> {
+        let (path, meta) = self.open_meta(h)?;
+        let Some(path) = path else {
+            let mut attrs = self.attrs.unnamed(&meta);
+            change(&mut attrs);
+            return Ok(self.info_with(&attrs, &meta));
+        };
+        self.attrs.update(&path, &meta, change);
+        Ok(self.file_info(&path, &meta))
+    }
+
+    /// Tells every open handle on `path` that its file is gone.
+    fn forget_opened(&self, path: &VPath) {
+        for opened in lock(&self.opened).iter().filter_map(Weak::upgrade) {
+            let mut current = write(&opened.path);
+            if current.as_ref() == Some(path) {
+                *current = None;
+            }
+        }
+    }
+
+    /// Tells every open handle that `from`, with everything below it, is now `to`.
+    fn move_opened(&self, from: &VPath, to: &VPath, is_dir: bool) {
+        for opened in lock(&self.opened).iter().filter_map(Weak::upgrade) {
+            let mut current = write(&opened.path);
+            let Some(rest) = current.as_ref().and_then(|p| p.strip_prefix(from)) else { continue };
+            let path = to.join(rest.as_str()).unwrap_or_else(|_| to.clone());
+            // The backend may have moved the folder by copying it: the old
+            // handle would go on writing to a file nobody can reach.
+            if is_dir
+                && let Some(file) = &opened.file
+                && let Ok(reopened) = self.fs.open(&path, &opened.reopen)
+            {
+                *lock(file) = reopened;
+            }
+            *current = Some(path);
         }
     }
 
@@ -407,6 +502,7 @@ impl Host {
     /// faster and the honest model for an ACL-free VFS. `GetSecurity` still
     /// reports a permissive descriptor for tools that read ACLs.
     pub fn get_security_by_name(&self, name: &str) -> Result<u32, NtStatus> {
+        let _paths = read(&self.paths);
         let (real, meta) = self.stat(name)?;
         let info = self.file_info(&real, &meta);
         Ok(info.file_attributes)
@@ -420,6 +516,7 @@ impl Host {
         granted: u32,
         file_attributes: u32,
     ) -> Result<(Handle, FspFsctlFileInfo), NtStatus> {
+        let _paths = read(&self.paths);
         self.check_writable()?;
         let want = Self::vpath(name)?;
         if self.resolve(&want).is_ok() {
@@ -456,6 +553,7 @@ impl Host {
 
     /// `Open` — existing file or directory.
     pub fn open(&self, name: &str, create_options: u32, granted: u32) -> Result<(Handle, FspFsctlFileInfo), NtStatus> {
+        let _paths = read(&self.paths);
         let (real, meta) = self.stat(name)?;
         let wants_dir = create_options & FILE_DIRECTORY_FILE != 0;
         let must_file = create_options & FILE_NON_DIRECTORY_FILE != 0;
@@ -504,12 +602,11 @@ impl Host {
         if h.is_dir {
             return Err(STATUS_FILE_IS_A_DIRECTORY);
         }
-        let Some(file) = &h.file else { return Err(STATUS_INVALID_HANDLE) };
-        let path = h.path();
+        let Some(file) = h.file() else { return Err(STATUS_INVALID_HANDLE) };
+        let _paths = read(&self.paths);
         lock(file).set_len(0).map_err(|e| status_of_io(e.kind()))?;
-        let meta = self.metadata(&path)?; // post-truncate state for FileInfo
         let now = attrs::filetime_now();
-        self.attrs.update(&path, &meta, |a| {
+        self.open_info(h, |a| {
             a.attributes = if replace_attributes {
                 attrs::sanitize_attributes(file_attributes, false)
             } else {
@@ -517,21 +614,30 @@ impl Host {
             };
             a.last_write_time = now;
             a.change_time = now;
-        });
-        Ok(self.file_info(&path, &meta))
+        })
     }
 
     /// `Cleanup` — not the last close; performs the deferred delete and applies
     /// cheap timestamp side-effects. Errors cannot be reported (void callback).
     pub fn cleanup(&self, h: &Handle, flags: u32) {
-        let path = h.path();
         if flags & CLEANUP_DELETE != 0 {
+            // Exclusive, so that nothing is created at the path before the other
+            // handles on the deleted file have let go of it.
+            let _paths = write(&self.paths);
+            // Without a path the file is gone already, and its old name is not ours.
+            let Ok(path) = h.path() else { return };
             // Cleanup cannot report errors (void callback) — the authoritative
             // checks already ran in CanDelete/SetDelete.
-            let _removed = if h.is_dir { self.fs.remove_dir(&path) } else { self.fs.remove_file(&path) };
+            let removed = if h.is_dir { self.fs.remove_dir(&path) } else { self.fs.remove_file(&path) };
             self.attrs.remove(&path);
             self.evict_fold(&path);
+            if removed.is_ok() {
+                self.forget_opened(&path);
+                return;
+            }
         }
+        let _paths = read(&self.paths);
+        let Ok(path) = h.path() else { return };
         if flags
             & (CLEANUP_SET_LAST_ACCESS_TIME
                 | CLEANUP_SET_LAST_WRITE_TIME
@@ -563,7 +669,7 @@ impl Host {
         if h.is_dir {
             return Err(STATUS_INVALID_DEVICE_REQUEST);
         }
-        let Some(file) = &h.file else { return Err(STATUS_INVALID_HANDLE) };
+        let Some(file) = h.file() else { return Err(STATUS_INVALID_HANDLE) };
         let mut f = lock(file);
         f.seek(SeekFrom::Start(offset)).map_err(|e| status_of_io(e.kind()))?;
         let n = f.read(buf).map_err(|e| status_of_io(e.kind()))?;
@@ -582,7 +688,8 @@ impl Host {
         if h.is_dir {
             return Err(STATUS_INVALID_DEVICE_REQUEST);
         }
-        let Some(file) = &h.file else { return Err(STATUS_ACCESS_DENIED) };
+        let Some(file) = h.file() else { return Err(STATUS_ACCESS_DENIED) };
+        let _paths = read(&self.paths);
         let mut f = lock(file);
         let len = if to_end || h.append {
             f.seek(SeekFrom::End(0)).map_err(|e| status_of_io(e.kind()))?;
@@ -601,33 +708,29 @@ impl Host {
         };
         let n = f.write(&buf[..len]).map_err(|e| status_of_io(e.kind()))?;
         drop(f);
-        let path = h.path();
-        let meta = self.metadata(&path)?;
         let now = attrs::filetime_now();
-        self.attrs.update(&path, &meta, |a| {
+        let info = self.open_info(h, |a| {
             a.last_write_time = now;
             a.change_time = now;
-        });
-        Ok((n, self.file_info(&path, &meta)))
+        })?;
+        Ok((n, info))
     }
 
     /// `Flush`. `h == None` means a whole-volume flush.
     pub fn flush(&self, h: Option<&Handle>) -> Result<Option<FspFsctlFileInfo>, NtStatus> {
         let Some(h) = h else { return Ok(None) };
-        if let Some(file) = &h.file {
+        if let Some(file) = h.file() {
+            let _paths = read(&self.paths);
             lock(file).sync_all().map_err(|e| status_of_io(e.kind()))?;
-            let path = h.path();
-            let meta = self.metadata(&path)?;
-            return Ok(Some(self.file_info(&path, &meta)));
+            return self.open_info(h, |_| {}).map(Some);
         }
         Ok(None)
     }
 
     /// `GetFileInfo`.
     pub fn get_file_info(&self, h: &Handle) -> Result<FspFsctlFileInfo, NtStatus> {
-        let path = h.path();
-        let meta = self.metadata(&path)?;
-        Ok(self.file_info(&path, &meta))
+        let _paths = read(&self.paths);
+        self.open_info(h, |_| {})
     }
 
     /// `SetBasicInfo` — attributes + file times (0 / INVALID sentinel = keep).
@@ -643,11 +746,10 @@ impl Host {
         if self.read_only {
             return Err(STATUS_MEDIA_WRITE_PROTECTED);
         }
-        let path = h.path();
-        let meta = self.metadata(&path)?;
-        self.attrs.update(&path, &meta, |a| {
+        let _paths = read(&self.paths);
+        self.open_info(h, |a| {
             if file_attributes != attrs::INVALID_FILE_ATTRIBUTES {
-                a.attributes = attrs::sanitize_attributes(file_attributes, meta.is_dir());
+                a.attributes = attrs::sanitize_attributes(file_attributes, h.is_dir);
                 a.chosen = true;
             }
             if creation_time != 0 {
@@ -662,8 +764,7 @@ impl Host {
             if change_time != 0 {
                 a.change_time = change_time;
             }
-        });
-        Ok(self.file_info(&path, &meta))
+        })
     }
 
     /// `SetFileSize` / `SetAllocationSize`.
@@ -672,15 +773,15 @@ impl Host {
     /// the file size (which truncates the file, per NTFS rules) or when the
     /// EOF size itself is set.
     pub fn set_file_size(&self, h: &Handle, new_size: u64, is_allocation: bool) -> Result<FspFsctlFileInfo, NtStatus> {
+        let _paths = read(&self.paths);
         self.check_writable()?;
         if h.is_dir {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        let Some(file) = &h.file else { return Err(STATUS_INVALID_HANDLE) };
+        let Some(file) = h.file() else { return Err(STATUS_INVALID_HANDLE) };
         // Whether this handle may write was settled when it was opened; a file
         // created read-only is still sized through the handle that created it.
-        let path = h.path();
-        let meta = self.metadata(&path)?;
+        let (_, meta) = self.open_meta(h)?;
         if is_allocation {
             // Shrinking the allocation below the file size truncates the
             // file (NTFS rules); growing it is a no-op for us — allocation
@@ -691,14 +792,13 @@ impl Host {
         } else {
             lock(file).set_len(new_size).map_err(|e| status_of_io(e.kind()))?;
         }
-        let meta = self.metadata(&path)?;
-        Ok(self.file_info(&path, &meta))
+        self.open_info(h, |_| {})
     }
 
     /// Shared `CanDelete` / `SetDelete(true)` validation.
     fn validate_delete(&self, h: &Handle) -> Result<(), NtStatus> {
         self.check_writable()?;
-        let path = h.path();
+        let path = h.path()?;
         let meta = self.metadata(&path)?;
         if self.file_readonly(&path, &meta) {
             return Err(STATUS_CANNOT_DELETE);
@@ -711,19 +811,23 @@ impl Host {
 
     /// `CanDelete`.
     pub fn can_delete(&self, h: &Handle) -> Result<(), NtStatus> {
+        let _paths = read(&self.paths);
         self.validate_delete(h)
     }
 
     /// `SetDelete`. `delete == false` clears a pending delete (always fine).
     pub fn set_delete(&self, h: &Handle, delete: bool) -> Result<(), NtStatus> {
+        let _paths = read(&self.paths);
         if delete { self.validate_delete(h) } else { Ok(()) }
     }
 
-    /// `Rename` — the handle follows the file, so `h.path` is updated.
+    /// `Rename`. Every open handle follows the file, not only `h`: the driver
+    /// allows others on the same file and, for a POSIX rename, below a folder.
     pub fn rename(&self, h: &Handle, new_name: &str, replace_if_exists: bool) -> Result<(), NtStatus> {
         self.check_writable()?;
         let want = Self::vpath(new_name)?;
-        let from = h.path();
+        let _paths = write(&self.paths);
+        let from = h.path()?;
         let mut replaced = None;
         // Existing destination, other than the source itself under another
         // spelling? Without replace rights it is a collision.
@@ -749,7 +853,10 @@ impl Host {
             _ => self.resolve_for_create(&want)?,
         };
         self.fs.rename(&from, &to).map_err(|e| status_of(&e, false))?;
-        *write(&h.path) = to.clone();
+        if from != to {
+            self.forget_opened(&to); // handles on what was replaced
+            self.move_opened(&from, &to, h.is_dir);
+        }
         self.attrs.rename(&from, &to);
         self.evict_fold(&from);
         self.cache_fold(&to);
@@ -775,6 +882,7 @@ impl Host {
         if !h.is_dir {
             return Err(STATUS_NOT_A_DIRECTORY);
         }
+        let _paths = read(&self.paths);
         // No marker starts a scan (or restarts it): list now, so what the scan shows is one
         // snapshot. A marker resumes the scan that is already running.
         let listing = self.listing(h, marker.is_none())?;
@@ -804,7 +912,7 @@ impl Host {
         if !fresh && let Some(listing) = &*slot {
             return Ok(Arc::clone(listing));
         }
-        let built = Arc::new(self.list_dir(&h.path())?);
+        let built = Arc::new(self.list_dir(&h.path()?)?);
         *slot = Some(Arc::clone(&built));
         Ok(built)
     }
@@ -839,10 +947,11 @@ impl Host {
 
     /// `GetDirInfoByName` — single-entry lookup relative to a dir handle.
     pub fn get_dir_info_by_name(&self, h: &Handle, name: &str) -> Result<DirInfoBuf, NtStatus> {
+        let _paths = read(&self.paths);
         if !h.is_dir {
             return Err(STATUS_NOT_A_DIRECTORY);
         }
-        let dir = h.path();
+        let dir = h.path()?;
         // `name` is a single component (FSP_FSCTL guaranteed); reject anything
         // shaped otherwise defensively.
         if name.contains(['\\', '/']) {

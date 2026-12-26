@@ -28,6 +28,9 @@ struct Fixture {
     mod_lo: PathBuf,
 }
 
+/// What `synth-game` writes through unusual spellings of the root.
+const SPELLINGS: [&str; 5] = ["rooted.txt", "drive.txt", "dotted.txt", "slashed.txt", "short.txt"];
+
 fn write(p: &Path, s: &str) {
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     std::fs::write(p, s).unwrap();
@@ -69,6 +72,12 @@ fn make_fixture(tag: &str) -> Fixture {
     write(&mod_hi.join("handle_del.txt"), "del");
     write(&mod_hi.join("handle_ren.txt"), "ren");
     write(&mod_hi.join("modtree").join("x.txt"), "x");
+    write(&base.join("saves").join("slot.sav"), "old");
+    write(&base.join("slots").join("base.sav"), "old");
+    write(&mod_lo.join("slots").join("mod.sav"), "old");
+    for name in SPELLINGS {
+        write(&base.join(name), "orig");
+    }
 
     Fixture { dir, root: base, overwrite, mod_hi, mod_lo }
 }
@@ -248,6 +257,23 @@ fn injected_process_sees_merged_view() {
         ("handle_renamed_read", "ren"),
         ("handle_old_left", "false"),
         ("remove_all", "err:5"),
+        ("saves_delete", "ok"),
+        ("saves_rmdir", "ok"),
+        ("saves_mkdir", "ok"),
+        ("saves_empty", ""),
+        ("saves_old", "false"),
+        ("saves_write", "ok"),
+        ("saves_list", "new.sav"),
+        ("slots_away", "ok"),
+        ("slots_back", "ok"),
+        ("slots_list", "new.sav"),
+        ("saves_left", "false"),
+        ("spell_rooted", "ok"),
+        ("spell_drive", "ok"),
+        ("spell_dotted", "ok"),
+        ("spell_slashed", "ok"),
+        ("spell_short", "ok"),
+        ("nul", "ok"),
     ] {
         assert_eq!(lines[key], expected, "{key}");
     }
@@ -260,7 +286,13 @@ fn injected_process_sees_merged_view() {
         fx.root.join("tree").join("base.txt"),
         fx.root.join("Case.txt"),
         fx.root.join("mm.txt"),
+        fx.root.join("saves").join("slot.sav"),
+        fx.root.join("slots").join("base.sav"),
     ] {
         assert!(file.exists(), "layer and base files stay: {}", file.display());
+    }
+    for name in SPELLINGS {
+        assert_eq!(std::fs::read_to_string(fx.root.join(name)).unwrap(), "orig", "{name} must not be written in place");
+        assert_eq!(std::fs::read_to_string(fx.overwrite.join(name)).unwrap(), "changed", "{name}");
     }
 }

@@ -184,11 +184,17 @@ impl Vfs {
     /// holding anything else is refused with [`VfsError::HiddenEntries`], and
     /// two paths that reach the same host file or folder are left alone, except
     /// that a new spelling of the name (`a.txt` to `A.txt`) is carried out.
+    /// Nothing is copied out of a read-only mount, as the original could not be
+    /// removed: the move fails with [`VfsError::ReadOnly`].
     pub fn rename(&self, from: impl AsRef<str>, to: impl AsRef<str>) -> Result<()> {
         let (from, to) = (VPath::new(from)?, VPath::new(to)?);
         match self.fs.rename(&from, &to) {
             Err(VfsError::CrossDevice { .. }) => {
                 let src_is_dir = self.fs.metadata(&from)?.is_dir();
+                // A rename onto itself does nothing, except on a backend that takes
+                // no changes at all: there the copy would be made, over whatever is
+                // at `to`, and only then would removing the original fail.
+                self.fs.rename(&from, &from)?;
                 let locations = self.fs.host_location(&from).zip(self.fs.host_location(&to));
                 // One host entry under two virtual names: there is nothing to
                 // move, and copying it over itself and deleting "the original"

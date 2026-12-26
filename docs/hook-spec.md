@@ -90,7 +90,7 @@ but names created in the overwrite layer keep the casing the app used.
 | Write open / create / truncate dispositions | Captured into `overwrite/` (parents created). A lower-layer winner is copied up first so the write sees merged content; read-only bits are cleared on the copy. |
 | `DeleteFile` on overwrite file | Real delete; whiteout written if a lower layer also provides it. |
 | `DeleteFile` on layer/base file | `.ovh-deleted` marker created in `overwrite/<dir>/`; file vanishes from the merged view. Layers are never modified. |
-| `CreateDirectory` | Merged-exists → `ERROR_ALREADY_EXISTS`; missing parent → `ERROR_PATH_NOT_FOUND`; otherwise created in `overwrite/`. |
+| `CreateDirectory` | Merged-exists → `ERROR_ALREADY_EXISTS`; missing parent → `ERROR_PATH_NOT_FOUND`; otherwise created in `overwrite/`. Where a lower folder was deleted, its marker stays beside the new folder, which therefore shows nothing of the old one. The same goes for a folder moved there. |
 | `RemoveDirectory` | Virtual directory must be empty; overwrite remnants (markers) are cleared, then lower providers hidden via a whiteout. |
 | `FindFirstFile*`/`FindNextFile*` | Fully synthesized listing: merged names + `.`/`..`, wildcard match (DOS quirks approximated), attributes/sizes/times of the *winning* file. Nonexistent dir → `ERROR_PATH_NOT_FOUND`; no matches → `ERROR_FILE_NOT_FOUND`. |
 | `GetFileAttributes*` | Attributes of the winning file. Missing → `INVALID_FILE_ATTRIBUTES` + `ERROR_FILE_NOT_FOUND`. |
@@ -103,7 +103,8 @@ but names created in the overwrite layer keep the casing the app used.
 | Open with delete access (`DELETE`, `FILE_DELETE_CHILD`, `GENERIC_ALL`, `MAXIMUM_ALLOWED`) | A lower-layer file is copied into `overwrite/` first, so the handle never points at a layer; the copy stays even if nothing is deleted. For a folder a lower layer provides → `ERROR_ACCESS_DENIED`. |
 | `SetFileInformationByHandle` (disposition, rename) | Applies to the overwrite copy; a delete or rename also whites out what lower layers provide. |
 | `NtCreateFile` / `NtOpenFile` relative to a folder handle, asking to delete | `STATUS_ACCESS_DENIED` when that folder is in a layer or the base (e.g. `std::fs::remove_dir_all` on a mod folder). |
-| Drive-relative paths (`C:foo`), `\\.\` device paths, paths outside the root | Passed through untouched. |
+| Relative (`foo`), rooted (`\dir\foo`) and drive-relative (`C:foo`) paths, `/`, trailing dots, `\\?\` and `\\.\` prefixes, 8.3 names of existing files | Resolved as Windows does (`GetFullPathNameW`, `GetLongPathNameW`), then matched against the root. |
+| Devices (`NUL`, `CONOUT$`, `\\.\pipe\x`), paths outside the root | Passed through untouched. |
 | Everything when `OPENVFS_HOOK_CONFIG` is unset/invalid | Nothing is hooked; the process is unaffected. |
 
 Isolation: the route map is per-process (built inside the target at attach).
@@ -144,6 +145,9 @@ deduped by resolved address):
   rule. Attributes/timestamps come from the winning real file (`.`,`..` may
   borrow the root's attrs). `WIN32_FIND_DATAA` names are converted through
   the system ANSI codepage.
+- **Other names for the root** are not recognised and reach the real folder: a volume GUID path
+  (`\\?\Volume{...}\`), an administrative share (`\\localhost\C$`), or a junction or `subst` drive that is not
+  the one in the config.
 - **Wildcards inside directory components** of a pattern resolve to nothing
   (Windows rejects those anyway).
 - **Layer protection is not complete**: an NT caller using absolute paths, a handle-relative open that

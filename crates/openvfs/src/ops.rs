@@ -109,7 +109,9 @@ pub fn copy_file(src_fs: &dyn FileSystem, src: &VPath, dst_fs: &dyn FileSystem, 
     if src_fs.metadata(src)?.is_dir() {
         return Err(VfsError::IsADirectory(src.clone()));
     }
-    if same_host_file(src_fs.host_location(src), dst_fs.host_location(dst)) {
+    if src_fs.entry_id(src) == dst_fs.entry_id(dst)
+        || same_host_file(src_fs.host_location(src), dst_fs.host_location(dst))
+    {
         return Err(VfsError::InvalidInput(msg::SAME_FILE));
     }
     stream_copy(src_fs, src, dst_fs, dst)
@@ -219,9 +221,10 @@ pub fn copy_tree(src_fs: &dyn FileSystem, src: &VPath, dst_fs: &dyn FileSystem, 
         return copy_file(src_fs, src, dst_fs, dst).map(drop);
     }
     let same_fs = std::ptr::addr_eq(src_fs, dst_fs);
+    let id = src_fs.entry_id(src);
     // `dst` or a folder above it being `src`, however it is spelled, would make
     // the copy feed itself without end.
-    if (same_fs && dst.ancestors().any(|a| src_fs.is_same_entry(src, &a)))
+    if dst.ancestors().any(|a| dst_fs.entry_id(&a) == id || (same_fs && src_fs.is_same_entry(src, &a)))
         || host_contains(src_fs.host_location(src), dst_fs.host_location(dst))
     {
         return Err(VfsError::InvalidInput(msg::INTO_ITSELF));

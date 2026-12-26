@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::{Arc, RwLock};
 
 use crate::error::{Result, VfsError};
-use crate::fs::{DirEntry, FileSystem, FileType, Metadata, OpenOptions, VfsFile, msg};
+use crate::fs::{DirEntry, EntryId, FileSystem, FileType, Metadata, OpenOptions, VfsFile, msg};
 use crate::ops;
 use crate::path::VPath;
 use crate::sync;
@@ -48,6 +48,10 @@ struct Route {
 }
 
 impl Route {
+    fn id(&self) -> EntryId {
+        self.fs.entry_id(&self.inner)
+    }
+
     fn wrap<T>(&self, result: Result<T>) -> Result<T> {
         result.map_err(|e| e.rebase(&self.mount))
     }
@@ -70,6 +74,10 @@ impl MountFs {
     }
 
     /// Mounts an already shared backend.
+    ///
+    /// Prefer this to [`MountFs::mount`] for a backend that is mounted more than
+    /// once: moves between its mounts are then single renames, while a clone of
+    /// the `Arc` passed to `mount` has them copied and deleted.
     pub fn mount_arc(&self, at: impl AsRef<str>, fs: Arc<dyn FileSystem>) -> Result<()> {
         let at = VPath::new(at)?;
         let mut table = sync::write(&self.table);
@@ -259,6 +267,10 @@ impl FileSystem for MountFs {
         if Arc::ptr_eq(&src.fs, &dst.fs) {
             return src.fs.rename(&src.inner, &dst.inner).map_err(|e| outer(e, (&src, from), (&dst, to)));
         }
+        // The same entry behind two wrappers: a rename onto itself.
+        if src.id() == dst.id() {
+            return src.wrap(src.fs.metadata(&src.inner)).map(drop);
+        }
         Err(VfsError::CrossDevice { from: from.clone(), to: to.clone() })
     }
 
@@ -284,7 +296,9 @@ impl FileSystem for MountFs {
         if Arc::ptr_eq(&src.fs, &dst.fs) {
             return src.fs.copy_file(&src.inner, &dst.inner).map_err(|e| outer(e, (&src, from), (&dst, to)));
         }
-        if ops::same_host_file(src.fs.host_location(&src.inner), dst.fs.host_location(&dst.inner)) {
+        if src.id() == dst.id()
+            || ops::same_host_file(src.fs.host_location(&src.inner), dst.fs.host_location(&dst.inner))
+        {
             return Err(VfsError::InvalidInput(msg::SAME_FILE));
         }
         ops::stream_copy(self, from, self, to)
@@ -312,6 +326,18 @@ impl FileSystem for MountFs {
         r.fs.host_location(&r.inner)
     }
 
+    fn entry_id(&self, path: &VPath) -> EntryId {
+        self.route(path).map_or_else(|| EntryId::new(self, path), |r| r.id())
+    }
+
+    fn refresh(&self) {
+        // Collected first, so that no backend is called while the table is locked.
+        let mounted: Vec<_> = sync::read(&self.table).values().cloned().collect();
+        for fs in mounted {
+            fs.refresh();
+        }
+    }
+
     fn is_same_entry(&self, a: &VPath, b: &VPath) -> bool {
         if a == b {
             return true;
@@ -320,7 +346,7 @@ impl FileSystem for MountFs {
         if Arc::ptr_eq(&ra.fs, &rb.fs) {
             return ra.fs.is_same_entry(&ra.inner, &rb.inner);
         }
-        ops::same_host_file(ra.fs.host_location(&ra.inner), rb.fs.host_location(&rb.inner))
+        ra.id() == rb.id() || ops::same_host_file(ra.fs.host_location(&ra.inner), rb.fs.host_location(&rb.inner))
     }
 
     fn open(&self, path: &VPath, options: &OpenOptions) -> Result<Box<dyn VfsFile>> {

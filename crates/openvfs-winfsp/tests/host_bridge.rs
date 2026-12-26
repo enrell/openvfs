@@ -16,8 +16,8 @@ use openvfs_winfsp::MountOptions;
 use openvfs_winfsp::abi::DirInfoBuf;
 use openvfs_winfsp::host::{CLEANUP_DELETE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, Handle, Host};
 use openvfs_winfsp::status::{
-    STATUS_DIRECTORY_NOT_EMPTY, STATUS_FILE_IS_A_DIRECTORY, STATUS_MEDIA_WRITE_PROTECTED, STATUS_NOT_A_DIRECTORY,
-    STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
+    STATUS_DIRECTORY_NOT_EMPTY, STATUS_FILE_DELETED, STATUS_FILE_IS_A_DIRECTORY, STATUS_MEDIA_WRITE_PROTECTED,
+    STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
 };
 
 const RW: u32 = 0xC000_0000; // GENERIC_READ | GENERIC_WRITE
@@ -474,4 +474,92 @@ fn layers_spelled_differently_are_listed_once() {
     let (root, _) = h.open("\\", FILE_DIRECTORY_FILE, R).unwrap();
     let names = dir_names(&h, &root);
     assert_eq!(names.len(), 3, "{names:?}");
+}
+
+const FILE_RW: u32 = 0x0012_019F; // what the driver makes of GENERIC_READ | GENERIC_WRITE
+
+fn put(h: &Host, name: &str, contents: &[u8]) {
+    let (f, _) = h.create(name, 0, FILE_RW, NORMAL_ATTRS).unwrap();
+    h.write(&f, contents, 0, false, false).unwrap();
+    h.cleanup(&f, 0);
+}
+
+fn get(h: &Host, name: &str) -> String {
+    let (f, info) = h.open(name, 0, R).unwrap();
+    let mut buf = vec![0; info.file_size as usize];
+    let n = h.read(&f, &mut buf, 0).unwrap();
+    String::from_utf8(buf[..n].to_vec()).unwrap()
+}
+
+#[test]
+fn every_open_handle_follows_a_rename() {
+    let h = default_host();
+    put(&h, "\\app.log", b"OLD");
+    let (reader, _) = h.open("\\app.log", 0, R).unwrap();
+    let (writer, _) = h.open("\\app.log", 0, FILE_RW).unwrap();
+    let (mover, _) = h.open("\\app.log", 0, DELETE).unwrap();
+    h.rename(&mover, "\\app.log.1", false).unwrap();
+
+    assert_eq!(h.get_file_info(&reader).unwrap().file_size, 3);
+    let (n, info) = h.write(&writer, b"rotated", 0, false, false).unwrap();
+    assert_eq!((n, info.file_size), (7, 7));
+    assert_eq!(get(&h, "\\app.log.1"), "rotated");
+
+    // The program starts a new log and deletes the old one. The driver asks for
+    // that on the last handle to close, whichever it is.
+    put(&h, "\\app.log", b"NEW");
+    h.set_delete(&reader, true).unwrap();
+    h.cleanup(&reader, CLEANUP_DELETE);
+    assert_eq!(get(&h, "\\app.log"), "NEW");
+    assert_eq!(h.open("\\app.log.1", 0, R).map(drop).unwrap_err(), STATUS_OBJECT_NAME_NOT_FOUND);
+}
+
+#[test]
+fn handles_on_a_deleted_or_replaced_file_leave_its_successor_alone() {
+    for replace in [false, true] {
+        let h = default_host();
+        put(&h, "\\f", b"old");
+        put(&h, "\\g", b"new");
+        let (orphan, _) = h.open("\\f", 0, FILE_RW).unwrap();
+        if replace {
+            let (g, _) = h.open("\\g", 0, DELETE).unwrap();
+            h.rename(&g, "\\f", true).unwrap();
+        } else {
+            let (f, _) = h.open("\\f", 0, DELETE).unwrap();
+            h.cleanup(&f, CLEANUP_DELETE);
+            put(&h, "\\f", b"new");
+        }
+        // It still works on what it has open, and says so.
+        let (n, info) = h.write(&orphan, b"older", 0, false, false).unwrap();
+        assert_eq!((n, info.file_size), (5, 5), "replace: {replace}");
+        assert_eq!(h.set_file_size(&orphan, 2, false).unwrap().file_size, 2);
+        assert_eq!(h.set_delete(&orphan, true).unwrap_err(), STATUS_FILE_DELETED);
+        assert_eq!(h.rename(&orphan, "\\h", false).unwrap_err(), STATUS_FILE_DELETED);
+        h.cleanup(&orphan, CLEANUP_DELETE);
+        assert_eq!(get(&h, "\\f"), "new", "replace: {replace}");
+    }
+}
+
+#[test]
+fn files_open_below_a_folder_follow_its_rename() {
+    let lower = MemoryFs::new();
+    lower.create_dir(&VPath::new("/dir").unwrap()).unwrap();
+    for name in ["/dir/log", "/dir/other"] {
+        let options = OpenOptions::new().write(true).create(true);
+        lower.open(&VPath::new(name).unwrap(), &options).unwrap().write_all(b"1").unwrap();
+    }
+    // The overlay moves the folder by copying it.
+    let h = host_with(OverlayFs::new(MemoryFs::new(), lower), &MountOptions::default());
+    let (log, _) = h.open("\\dir\\log", 0, FILE_RW).unwrap();
+    h.write(&log, b"2", 1, false, false).unwrap();
+    let (dir, _) = h.open("\\dir", FILE_DIRECTORY_FILE, DELETE).unwrap();
+    h.rename(&dir, "\\moved", false).unwrap();
+    assert_eq!(h.write(&log, b"3", 2, false, false).unwrap().1.file_size, 3);
+    assert_eq!(get(&h, "\\moved\\log"), "123");
+
+    h.create("\\dir", FILE_DIRECTORY_FILE, FILE_RW, NORMAL_ATTRS).unwrap();
+    put(&h, "\\dir\\log", b"another");
+    h.cleanup(&log, CLEANUP_DELETE);
+    assert_eq!(get(&h, "\\dir\\log"), "another");
+    assert!(h.open("\\moved\\log", 0, R).is_err());
 }

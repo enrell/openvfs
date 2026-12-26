@@ -61,7 +61,7 @@ mod vfs;
 
 pub use casefold::CaseFoldFs;
 pub use error::{Result, VfsError};
-pub use fs::{DirEntry, FileSystem, FileType, Metadata, OpenOptions, VfsFile};
+pub use fs::{DirEntry, EntryId, FileSystem, FileType, Metadata, OpenOptions, VfsFile};
 pub use memory::MemoryFs;
 pub use mount::MountFs;
 pub use ops::Walk;
