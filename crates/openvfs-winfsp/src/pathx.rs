@@ -78,9 +78,8 @@ pub fn fold_path(path: &VPath) -> String {
 /// Ordering key for a directory entry name in our enumeration order.
 ///
 /// We order by the folded name first and the exact name second, which keeps
-/// the order stable and total even when a directory contains names that differ
-/// only in case (the VFS allows that; Windows tolerates it: both entries are
-/// listed, though opening them resolves to the first match).
+/// the order stable and total. (A listing shows one of the names that differ
+/// only in case, which the VFS allows and Windows cannot tell apart.)
 #[must_use]
 pub fn entry_key(name: &str) -> (String, String) {
     (fold(name), name.to_owned())

@@ -15,6 +15,7 @@ mod conformance;
 mod data_safety;
 mod differential;
 mod faults;
+mod host_tree;
 mod memory;
 mod mount;
 mod overlay;

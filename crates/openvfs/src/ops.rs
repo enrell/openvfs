@@ -42,7 +42,8 @@ fn put(fs: &dyn FileSystem, path: &VPath, data: &[u8], options: OpenOptions) -> 
 /// Replaces the contents of `path` so that readers see either the old or the
 /// new bytes, never a mix: the data is written to a temporary sibling, synced,
 /// then renamed over `path`. On failure the temporary file is removed and
-/// `path` is left untouched.
+/// `path` is left untouched. On a host directory the file keeps its
+/// permissions, and a read-only one is not replaced.
 ///
 /// Atomicity relies on the backend's `rename` replacing files atomically,
 /// which holds for [`crate::MemoryFs`], [`crate::OverlayFs`] and (POSIX and
@@ -60,7 +61,7 @@ pub fn write_atomic(fs: &dyn FileSystem, path: &VPath, data: &[u8]) -> Result<()
         let mut file = fs.open(&tmp, &OpenOptions::new().write(true).create_new(true))?;
         file.write_all(data).and_then(|()| file.sync_all()).map_err(|e| VfsError::from_io(&tmp, e))?;
         drop(file);
-        fs.rename(&tmp, path)
+        fs.replace_file(&tmp, path)
     })();
     if result.is_err() {
         let _ = fs.remove_file(&tmp);
@@ -217,7 +218,10 @@ pub fn copy_tree(src_fs: &dyn FileSystem, src: &VPath, dst_fs: &dyn FileSystem, 
     if src_fs.metadata(src)?.is_file() {
         return copy_file(src_fs, src, dst_fs, dst).map(drop);
     }
-    if (std::ptr::addr_eq(src_fs, dst_fs) && dst.starts_with(src))
+    let same_fs = std::ptr::addr_eq(src_fs, dst_fs);
+    // `dst` or a folder above it being `src`, however it is spelled, would make
+    // the copy feed itself without end.
+    if (same_fs && dst.ancestors().any(|a| src_fs.is_same_entry(src, &a)))
         || host_contains(src_fs.host_location(src), dst_fs.host_location(dst))
     {
         return Err(VfsError::InvalidInput(msg::INTO_ITSELF));

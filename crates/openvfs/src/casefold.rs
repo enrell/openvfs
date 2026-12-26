@@ -364,6 +364,10 @@ impl<F: FileSystem> FileSystem for CaseFoldFs<F> {
         self.inner.host_location(&self.lookup(path).into_path())
     }
 
+    fn is_same_entry(&self, a: &VPath, b: &VPath) -> bool {
+        self.inner.is_same_entry(&self.lookup(a).into_path(), &self.lookup(b).into_path())
+    }
+
     fn open(&self, path: &VPath, options: &OpenOptions) -> Result<Box<dyn VfsFile>> {
         options.validate()?;
         if options.create || options.create_new {

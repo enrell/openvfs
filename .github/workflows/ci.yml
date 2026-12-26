@@ -33,7 +33,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --workspace
+      - name: Install WinFsp
+        if: runner.os == 'Windows'
+        run: choco install winfsp -y --no-progress
+      - run: cargo test --workspace --no-fail-fast
+        env:
+          # On Windows, mounting and injecting must really happen: fail, do not skip.
+          OPENVFS_REQUIRE_WINFSP: ${{ runner.os == 'Windows' && '1' || '0' }}
+          OPENVFS_HOOK_E2E: ${{ runner.os == 'Windows' && '1' || '0' }}
 
   msrv:
     runs-on: ubuntu-latest

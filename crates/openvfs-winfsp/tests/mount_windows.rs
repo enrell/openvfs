@@ -8,7 +8,8 @@
 //!
 //! Every test short-circuits when `Mount::is_available()` is false — i.e. on
 //! machines without WinFsp installed — so the file still compiles and runs
-//! green on developer machines and CI without the driver.
+//! green on developer machines without the driver. CI installs it and sets
+//! `OPENVFS_REQUIRE_WINFSP=1`, which turns the skip into a failure.
 
 #![cfg(windows)]
 
@@ -24,7 +25,10 @@ static UNIQUE: AtomicU32 = AtomicU32::new(0);
 
 /// `true` when we should actually try to mount: WinFsp must be installed.
 fn winfsp_ready() -> bool {
-    Mount::is_available()
+    let available = Mount::is_available();
+    let required = std::env::var("OPENVFS_REQUIRE_WINFSP").as_deref() == Ok("1");
+    assert!(available || !required, "OPENVFS_REQUIRE_WINFSP=1, but the WinFsp runtime cannot be loaded");
+    available
 }
 
 /// A fresh, empty, unique directory inside %TEMP%.

@@ -296,7 +296,7 @@ impl FileSystem for MountFs {
         }
         let src = self.route_or_not_found(staged)?;
         let dst = self.route_or_not_found(target)?;
-        if src.mount != dst.mount {
+        if src.mount != dst.mount && !Arc::ptr_eq(&src.fs, &dst.fs) {
             return Err(VfsError::CrossDevice { from: staged.clone(), to: target.clone() });
         }
         src.fs.replace_file(&src.inner, &dst.inner).map_err(|e| outer(e, (&src, staged), (&dst, target)))
@@ -310,6 +310,17 @@ impl FileSystem for MountFs {
     fn host_location(&self, path: &VPath) -> Option<std::path::PathBuf> {
         let r = self.route(path)?;
         r.fs.host_location(&r.inner)
+    }
+
+    fn is_same_entry(&self, a: &VPath, b: &VPath) -> bool {
+        if a == b {
+            return true;
+        }
+        let (Some(ra), Some(rb)) = (self.route(a), self.route(b)) else { return false };
+        if Arc::ptr_eq(&ra.fs, &rb.fs) {
+            return ra.fs.is_same_entry(&ra.inner, &rb.inner);
+        }
+        ops::same_host_file(ra.fs.host_location(&ra.inner), rb.fs.host_location(&rb.inner))
     }
 
     fn open(&self, path: &VPath, options: &OpenOptions) -> Result<Box<dyn VfsFile>> {

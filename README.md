@@ -116,20 +116,21 @@ cargo test --workspace
 The integration suites form a single binary (`tests/it`), which makes both compiling and running much faster.
 To run just one suite: `cargo test -p open-vfs --test it conformance::` (or `differential::`, `overlay::`, …).
 
-There are **810 tests** (unit, integration, doctests and end-to-end CLI tests), organized in layers:
+There are **over 1,000 tests** (unit, integration, doctests and end-to-end CLI tests), organized in layers:
 
 | Suite | What it proves |
 |---|---|
-| [`conformance`](crates/openvfs/tests/it/conformance.rs) | **56 contract rules × 11 configurations** (memory, disk, disk following links, overlay over memory, overlay over disk, overlay with a disk upper, two lowers with decoys, stacked overlay, mount, nested mount, and a minimal third-party backend that uses the default implementations) = 616 tests |
-| [`differential`](crates/openvfs/tests/it/differential.rs) | random histories applied to a reference `MemoryFs` and to every configuration: the result, **the error variant and the path** must match at every step; the whole tree is compared periodically; lower layers must stay untouched |
+| [`conformance`](crates/openvfs/tests/it/conformance.rs) | **56 contract rules × 15 configurations** (memory, disk, disk following links, case-folded memory and disk, overlay over memory, over disk and with a disk upper, case-insensitive overlay, two lowers with decoys, stacked overlay, mount, nested mount, one backend mounted twice, and a minimal third-party backend that uses the default implementations) = 840 tests |
+| [`differential`](crates/openvfs/tests/it/differential.rs) | random histories applied to a reference `MemoryFs` and to every configuration: the result, **the error variant and the path** must match at every step; the whole tree is compared periodically; lower layers must stay untouched; case-insensitive backends also get each path in random case |
 | [`overlay`](crates/openvfs/tests/it/overlay.rs) | copy-on-write semantics and algebraic properties: `changes()` is exact and well classified; `commit` reproduces the merged view; `reset` restores the original |
 | [`faults`](crates/openvfs/tests/it/faults.rs) | fault injection at **every possible point**, in two models (dead disk and transient failure): resumable commit, `write_atomic` never exposes partial data, copy-up and rename never corrupt the view, directory-rename rollback |
+| [`host_tree`](crates/openvfs/tests/it/host_tree.rs) | operations on a real folder with hard links, symlinks, names that are not UTF-8 and restricted permissions: the disk changes only in what was asked |
 | [`concurrency`](crates/openvfs/tests/it/concurrency.rs) | parallel writers, exclusive `create_new`, `write_atomic` never observed half-done, appends are not lost, renames are atomic to listers, an overlay mutation "storm"; all under a deadlock watchdog |
 | [`scaling`](crates/openvfs/tests/it/scaling.rs) | complexity contracts: listing a directory does not depend on the size of its subtree, resolving a path does not depend on the number of mounts; they fail if either becomes linear again |
 | [`physical`](crates/openvfs/tests/it/physical.rs) | traversal attacks, device names, case aliases, symlinks and junctions (escapes, dangling, loops), special files |
 | [`memory`](crates/openvfs/tests/it/memory.rs), [`mount`](crates/openvfs/tests/it/mount.rs), [`api`](crates/openvfs/tests/it/api.rs) | quota accounting, handle semantics, mount shadowing, compile-time `Send`/`Sync`, error mapping and `VPath` properties |
 | [`cli`](crates/openvfs-sandbox/tests/cli.rs) | the real binary: exit codes, a dry run that leaves the disk alone, `--apply`, scripts, REPL, ANSI-free output in a pipe |
-| `openvfs-winfsp` ([`tests`](crates/openvfs-winfsp/tests)) | the callback bridge exercised without the driver; real-mount tests self-skip when WinFsp is not installed |
+| `openvfs-winfsp` ([`tests`](crates/openvfs-winfsp/tests)) | the callback bridge exercised without the driver; real-mount tests self-skip when WinFsp is not installed (CI installs it and requires them) |
 | `openvfs-hook` ([`tests`](crates/openvfs-hook/tests)) | end-to-end injection: a synthetic program sees the virtualized view only inside the hooked process (`OPENVFS_HOOK_E2E=1`) |
 
 **Randomized tests are reproducible** (seeded PRNG, no dependencies) and scalable through environment variables:

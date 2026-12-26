@@ -11,8 +11,10 @@ use openvfs::{MemoryFs, Vfs, VfsError};
 use super::{Rng, Tree, snapshot};
 
 /// A small name alphabet maximizes collisions (same path touched repeatedly).
-/// `ç` keeps non-ASCII names in every history.
-const NAMES: [&str; 3] = ["a", "b", "ç"];
+/// `B` keeps an upper-case name and `ç` a non-ASCII one in every history. No two
+/// differ only in case, so backends that ignore case can be held to the same
+/// outcomes.
+const NAMES: [&str; 3] = ["a", "B", "ç"];
 
 #[derive(Debug, Clone)]
 pub enum Op {
@@ -34,6 +36,30 @@ pub enum Op {
 }
 
 impl Op {
+    /// The same operation on other paths.
+    pub fn map_paths(&self, mut f: impl FnMut(&str) -> String) -> Self {
+        let mut op = self.clone();
+        match &mut op {
+            Self::Write(p, _)
+            | Self::WriteAtomic(p, _)
+            | Self::Append(p, _)
+            | Self::SetLen(p, _)
+            | Self::CreateDir(p)
+            | Self::CreateDirAll(p)
+            | Self::RemoveFile(p)
+            | Self::RemoveDir(p)
+            | Self::RemoveDirAll(p)
+            | Self::Read(p)
+            | Self::ReadDir(p)
+            | Self::Stat(p) => *p = f(p),
+            Self::Rename(a, b) | Self::Copy(a, b) | Self::CopyTree(a, b) => {
+                *a = f(a);
+                *b = f(b);
+            }
+        }
+        op
+    }
+
     pub fn is_mutation(&self) -> bool {
         !matches!(self, Self::Read(_) | Self::ReadDir(_) | Self::Stat(_))
     }

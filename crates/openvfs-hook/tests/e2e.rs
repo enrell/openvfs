@@ -5,10 +5,10 @@
 //! pointing at a synthetic layer stack — and asserts that the injected run
 //! observes the merged view while the baseline sees the raw base directory.
 //!
-//! The test is **opt-in and gracefully skipping**: it only runs the injected
-//! path when `OPENVFS_HOOK_E2E=1`. If the DLL isn't built, injection is
-//! blocked (AV/policy), or the platform isn't x64 Windows, it prints a skip
-//! reason and passes — so `cargo test --workspace` stays green everywhere.
+//! The injected run is **opt-in**: without `OPENVFS_HOOK_E2E=1` it is skipped,
+//! so `cargo test --workspace` stays green on a machine where injection is not
+//! welcome (AV/policy). Once asked for, anything that keeps it from running is
+//! a failure. CI asks for it.
 //!
 //!     OPENVFS_HOOK_E2E=1 cargo test -p openvfs-hook --test e2e
 
@@ -101,39 +101,25 @@ fn parse(out_path: &Path) -> HashMap<String, String> {
         .collect()
 }
 
-/// Locate (or build) the cdylib next to the test binaries.
-fn hook_dll() -> Option<PathBuf> {
-    // Cargo puts cdylib artifacts next to the binaries.
-    let inject = PathBuf::from(env!("CARGO_BIN_EXE_openvfs-inject"));
-    let dir = inject.parent()?.parent()?.to_path_buf(); // target/<profile>/
-    for name in ["openvfs_hook.dll", "openvfs-hook.dll"] {
-        let p = dir.join(name);
-        if p.exists() {
-            return Some(p);
-        }
+/// The hook DLL. Cargo tells a test where the binaries are but not where a
+/// cdylib ends up, so ask it: the build has nothing to do when the DLL is there.
+fn hook_dll() -> PathBuf {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut build = Command::new(cargo);
+    build.args(["build", "-p", "openvfs-hook", "--lib", "--message-format=json"]);
+    if !cfg!(debug_assertions) {
+        build.arg("--release");
     }
-    // Not built yet — try to build it (cdylib isn't an implicit test dep).
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let ws = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let status = Command::new(cargo).args(["build", "-p", "openvfs-hook", "--lib"]).current_dir(&ws).status().ok()?;
-    if !status.success() {
-        return None;
-    }
-    for name in ["openvfs_hook.dll", "openvfs-hook.dll"] {
-        let p = dir.join(name);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    // Look in the workspace target dir (cargo may build to a shared target).
-    let target = ws.parent()?.parent()?.join("target").join("debug");
-    for name in ["openvfs_hook.dll", "openvfs-hook.dll"] {
-        let p = target.join(name);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    None
+    let output = build.current_dir(env!("CARGO_MANIFEST_DIR")).output().expect("run cargo build");
+    assert!(output.status.success(), "cargo build failed:\n{}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|message| message["filenames"].as_array().cloned())
+        .flatten()
+        .filter_map(|file| file.as_str().map(PathBuf::from))
+        .find(|file| file.file_name().is_some_and(|name| name == "openvfs_hook.dll"))
+        .expect("cargo build reported no openvfs_hook.dll")
 }
 
 fn assert_shared_view(lines: &HashMap<String, String>) {
@@ -182,10 +168,7 @@ fn injected_process_sees_merged_view() {
         eprintln!("skipping injected run: set OPENVFS_HOOK_E2E=1 to enable");
         return;
     }
-    let Some(dll) = hook_dll() else {
-        eprintln!("skipping injected run: openvfs_hook.dll not built/found");
-        return;
-    };
+    let dll = hook_dll();
 
     let fx = make_fixture("v");
     let cfg = write_config(&fx);
@@ -209,18 +192,8 @@ fn injected_process_sees_merged_view() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     eprintln!("injector stderr:\n{stderr}");
-    if !output.status.success() {
-        // Infrastructure failures (injection blocked, AV, policy) → skip,
-        // not fail. Child failures propagate the child's own exit code
-        // (< 64 or an NTSTATUS) and still indicate a real problem.
-        if let Some(code) = output.status.code()
-            && (64..128).contains(&code)
-        {
-            eprintln!("skipping: injector failed with code {code}");
-            return;
-        }
-        panic!("injected child failed: status={:?}\nstderr:\n{stderr}", output.status);
-    }
+    // A code in 64..128 is the injector itself failing; anything else is the child's.
+    assert!(output.status.success(), "injected run failed: status={:?}\nstderr:\n{stderr}", output.status);
 
     if let Ok(log) = std::fs::read_to_string(&log_path) {
         eprintln!("hook log:\n{log}");

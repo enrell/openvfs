@@ -389,3 +389,89 @@ fn saving_over_a_lower_file_via_backup_and_rename() {
     assert_eq!(save_over_lower_file(false), Err(STATUS_OBJECT_NAME_COLLISION));
     assert_eq!(save_over_lower_file(true).unwrap(), b"clean");
 }
+
+/// `FILE_WRITE_ATTRIBUTES | SYNCHRONIZE`, what `attrib` asks for.
+const WRITE_ATTRS: u32 = 0x0010_0100;
+const DELETE: u32 = 0x0001_0000;
+const READONLY: u32 = 0x1;
+const INVALID: u32 = u32::MAX;
+
+#[test]
+fn read_only_can_be_set_and_cleared_again() {
+    let h = default_host();
+    let (fh, info) = h.create("\\f", 0, RW, READONLY).unwrap();
+    assert_ne!(info.file_attributes & READONLY, 0);
+    // The handle that created it still writes and sizes it.
+    h.write(&fh, b"data", 0, false, false).unwrap();
+    h.set_file_size(&fh, 2, false).unwrap();
+    assert!(h.open("\\f", 0, W).is_err(), "no new writer");
+
+    let (attrs, _) = h.open("\\f", 0, WRITE_ATTRS).unwrap();
+    let cleared = h.set_basic_info(&attrs, NORMAL_ATTRS, 0, 0, 0, 0).unwrap();
+    assert_eq!(cleared.file_attributes & READONLY, 0);
+    h.open("\\f", 0, W).unwrap();
+    let (doomed, _) = h.open("\\f", 0, DELETE).unwrap();
+    h.set_delete(&doomed, true).unwrap();
+    h.cleanup(&doomed, CLEANUP_DELETE);
+    assert!(h.get_security_by_name("\\f").is_err());
+}
+
+#[test]
+fn a_file_read_only_on_disk_can_be_deleted_after_clearing_it() {
+    let dir = std::env::temp_dir().join(format!("openvfs-winfsp-ro-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join("locked");
+    std::fs::write(&file, b"x").unwrap();
+    let mut perms = std::fs::metadata(&file).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&file, perms).unwrap();
+    let h = host_with(openvfs::PhysicalFs::new(&dir).unwrap(), &MountOptions::default());
+
+    assert_ne!(h.get_security_by_name("\\locked").unwrap() & READONLY, 0);
+    let (attrs, _) = h.open("\\locked", 0, WRITE_ATTRS).unwrap();
+    // Changing only the times leaves it read-only.
+    assert_ne!(h.set_basic_info(&attrs, INVALID, 1, 0, 0, 0).unwrap().file_attributes & READONLY, 0);
+    h.set_basic_info(&attrs, NORMAL_ATTRS, 0, 0, 0, 0).unwrap();
+    let (doomed, _) = h.open("\\locked", 0, DELETE).unwrap();
+    h.set_delete(&doomed, true).unwrap();
+    h.cleanup(&doomed, CLEANUP_DELETE);
+    assert!(!file.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replacing_under_another_spelling_replaces_the_file() {
+    let h = default_host();
+    let (old, _) = h.create("\\settings.ini", 0, RW, NORMAL_ATTRS).unwrap();
+    h.write(&old, b"OLD", 0, false, false).unwrap();
+    let (tmp, _) = h.create("\\settings.tmp", 0, RW, NORMAL_ATTRS).unwrap();
+    h.write(&tmp, b"NEW", 0, false, false).unwrap();
+    h.rename(&tmp, "\\Settings.ini", true).unwrap();
+
+    let (root, _) = h.open("\\", FILE_DIRECTORY_FILE, R).unwrap();
+    assert_eq!(dir_names(&h, &root), [".", "..", "settings.ini"]);
+    let (now, _) = h.open("\\SETTINGS.INI", 0, R).unwrap();
+    let mut buf = [0u8; 8];
+    let n = h.read(&now, &mut buf, 0).unwrap();
+    assert_eq!(&buf[..n], b"NEW");
+
+    // A change of case alone is a rename, not a collision with itself.
+    h.rename(&now, "\\SETTINGS.ini", false).unwrap();
+    let (root, _) = h.open("\\", FILE_DIRECTORY_FILE, R).unwrap();
+    assert_eq!(dir_names(&h, &root), [".", "..", "SETTINGS.ini"]);
+}
+
+#[test]
+fn layers_spelled_differently_are_listed_once() {
+    let layer = |dir: &str, file: &str| {
+        let fs = MemoryFs::new();
+        fs.create_dir(&VPath::new(dir).unwrap()).unwrap();
+        fs.open(&VPath::new(format!("{dir}/{file}")).unwrap(), &OpenOptions::new().write(true).create(true)).unwrap();
+        Arc::new(fs) as Arc<dyn FileSystem>
+    };
+    let overlay = OverlayFs::with_layers(Arc::new(MemoryFs::new()), vec![layer("/Data", "a"), layer("/data", "b")]);
+    let h = host_with(overlay, &MountOptions::default());
+    let (root, _) = h.open("\\", FILE_DIRECTORY_FILE, R).unwrap();
+    let names = dir_names(&h, &root);
+    assert_eq!(names.len(), 3, "{names:?}");
+}

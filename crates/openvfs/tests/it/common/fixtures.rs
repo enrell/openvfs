@@ -5,10 +5,11 @@
 
 use std::any::Any;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use openvfs::{
     CaseFoldFs, DirEntry, FileSystem, MemoryFs, Metadata, MountFs, OpenOptions, OverlayFs, PhysicalFs, Symlinks, VPath,
-    VfsFile,
+    VfsError, VfsFile,
 };
 
 use super::{Entry, TempDir, Tree, populate};
@@ -133,6 +134,112 @@ pub fn mounted_nested(initial: &Tree) -> Fixture {
     Fixture::plain(Arc::new(outer))
 }
 
+/// One backend mounted at two places, every path reached through one mount or
+/// the other in turn, so two-path operations keep crossing between them.
+pub fn mounted_twice(initial: &Tree) -> Fixture {
+    let backend = mem_with(initial);
+    let mounts = MountFs::new();
+    mounts.mount_arc("/one", Arc::clone(&backend)).unwrap();
+    mounts.mount_arc("/two", Arc::clone(&backend)).unwrap();
+    Fixture::plain(Arc::new(TwiceMounted { backend, mounts, turn: AtomicUsize::new(0) }))
+}
+
+struct TwiceMounted {
+    /// Serves the root itself, which in the mount table is the list of mounts.
+    backend: Arc<dyn FileSystem>,
+    mounts: MountFs,
+    turn: AtomicUsize,
+}
+
+impl TwiceMounted {
+    fn alias(&self, path: &VPath) -> VPath {
+        let mount = ["/one", "/two"][self.turn.fetch_add(1, Ordering::Relaxed) % 2];
+        VPath::new(format!("{mount}{path}")).unwrap()
+    }
+}
+
+/// `path` as the caller knows it, without the mount point.
+fn unalias(path: &VPath) -> VPath {
+    VPath::new(path.as_str().get("/one".len()..).unwrap_or("")).unwrap()
+}
+
+fn unaliased(error: VfsError) -> VfsError {
+    use VfsError as E;
+    match error {
+        E::NotFound(p) => E::NotFound(unalias(&p)),
+        E::AlreadyExists(p) => E::AlreadyExists(unalias(&p)),
+        E::NotADirectory(p) => E::NotADirectory(unalias(&p)),
+        E::IsADirectory(p) => E::IsADirectory(unalias(&p)),
+        E::DirectoryNotEmpty(p) => E::DirectoryNotEmpty(unalias(&p)),
+        E::PermissionDenied(p) => E::PermissionDenied(unalias(&p)),
+        other => other,
+    }
+}
+
+impl FileSystem for TwiceMounted {
+    fn metadata(&self, path: &VPath) -> openvfs::Result<Metadata> {
+        if path.is_root() {
+            return self.backend.metadata(path);
+        }
+        self.mounts.metadata(&self.alias(path)).map_err(unaliased)
+    }
+    fn read_dir(&self, path: &VPath) -> openvfs::Result<Vec<DirEntry>> {
+        if path.is_root() {
+            return self.backend.read_dir(path);
+        }
+        let entries = self.mounts.read_dir(&self.alias(path)).map_err(unaliased)?;
+        Ok(entries.into_iter().map(|e| DirEntry { path: unalias(&e.path), ..e }).collect())
+    }
+    fn create_dir(&self, path: &VPath) -> openvfs::Result<()> {
+        if path.is_root() {
+            return self.backend.create_dir(path);
+        }
+        self.mounts.create_dir(&self.alias(path)).map_err(unaliased)
+    }
+    fn remove_file(&self, path: &VPath) -> openvfs::Result<()> {
+        if path.is_root() {
+            return self.backend.remove_file(path);
+        }
+        self.mounts.remove_file(&self.alias(path)).map_err(unaliased)
+    }
+    fn remove_dir(&self, path: &VPath) -> openvfs::Result<()> {
+        if path.is_root() {
+            return self.backend.remove_dir(path);
+        }
+        self.mounts.remove_dir(&self.alias(path)).map_err(unaliased)
+    }
+    fn remove_dir_all(&self, path: &VPath) -> openvfs::Result<()> {
+        if path.is_root() {
+            return self.backend.remove_dir_all(path);
+        }
+        self.mounts.remove_dir_all(&self.alias(path)).map_err(unaliased)
+    }
+    fn rename(&self, from: &VPath, to: &VPath) -> openvfs::Result<()> {
+        if from.is_root() || to.is_root() {
+            return self.backend.rename(from, to);
+        }
+        self.mounts.rename(&self.alias(from), &self.alias(to)).map_err(unaliased)
+    }
+    fn copy_file(&self, from: &VPath, to: &VPath) -> openvfs::Result<u64> {
+        if from.is_root() || to.is_root() {
+            return self.backend.copy_file(from, to);
+        }
+        self.mounts.copy_file(&self.alias(from), &self.alias(to)).map_err(unaliased)
+    }
+    fn replace_file(&self, staged: &VPath, target: &VPath) -> openvfs::Result<()> {
+        if staged.is_root() || target.is_root() {
+            return self.backend.replace_file(staged, target);
+        }
+        self.mounts.replace_file(&self.alias(staged), &self.alias(target)).map_err(unaliased)
+    }
+    fn open(&self, path: &VPath, options: &OpenOptions) -> openvfs::Result<Box<dyn VfsFile>> {
+        if path.is_root() {
+            return self.backend.open(path, options);
+        }
+        self.mounts.open(&self.alias(path), options).map_err(unaliased)
+    }
+}
+
 /// Case folding over memory: every name is unique ignoring case, so it must
 /// behave exactly like the backend it wraps.
 pub fn casefold_memory(initial: &Tree) -> Fixture {
@@ -203,6 +310,7 @@ macro_rules! for_each_fixture {
             overlay_stacked,
             mounted,
             mounted_nested,
+            mounted_twice,
             minimal,
             casefold_memory,
             casefold_physical,

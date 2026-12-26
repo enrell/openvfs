@@ -283,3 +283,24 @@ mod unix {
         assert_eq!(listed(&*disk, "/"), ["locked", "run.sh"], "no staging files left behind");
     }
 }
+
+#[test]
+fn a_folder_is_not_copied_into_itself_under_another_name() {
+    common::within(std::time::Duration::from_secs(20), || {
+        let shared: Arc<dyn FileSystem> = Arc::new(MemoryFs::new());
+        let mounts = MountFs::new();
+        mounts.mount_arc("/one", shared.clone()).unwrap();
+        mounts.mount_arc("/two", shared).unwrap();
+        let folded = OverlayFs::new(MemoryFs::new(), MemoryFs::new()).case_insensitive(true);
+        for (vfs, from, to) in [
+            (Vfs::new(CaseFoldFs::new(MemoryFs::new())), "/a", "/A/in"),
+            (Vfs::new(folded), "/a", "/A/in"),
+            (Vfs::new(mounts), "/one/a", "/two/a/in"),
+        ] {
+            vfs.create_dir(from).unwrap();
+            vfs.write(format!("{from}/f"), "x").unwrap();
+            assert!(matches!(vfs.copy_dir_all(from, to), Err(VfsError::InvalidInput(_))), "{to}");
+            assert_eq!(listed(vfs.backend().as_ref(), from), ["f"]);
+        }
+    });
+}

@@ -16,9 +16,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the pr
   listings are cached and dropped by every change made through the wrapper. Runs the conformance and differential
   suites over memory, a host folder, and an overlay of case-folded layers.
 - `open-vfs`: `VfsError::HiddenEntries`, and the defaulted `FileSystem` methods `replace_file`,
-  `has_hidden_entries` and `host_location`.
+  `has_hidden_entries`, `host_location` and `is_same_entry`.
 
 ### Changed
+- `ops::write_atomic` replaces through `replace_file`: on a host folder the file keeps its mode and, where
+  permitted, its owner, and a read-only file is now refused with `PermissionDenied`.
 - `OverlayFs::commit` writes each file beside its target and renames it into place, and removes what has to go
   last. A commit that fails leaves every file it had not yet replaced, and can be run again.
 - Copies replace their destination instead of truncating it, so a failed copy leaves the old content. The
@@ -36,6 +38,17 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the pr
   empties or deletes it (`open-vfs`).
 - A case-insensitive `OverlayFs` now ignores case in listings, `changes` and `commit` too, including renames
   that only change case (`open-vfs`).
+- `copy_dir_all` of a folder into itself under another spelling (a case-insensitive backend) or through a
+  second mount of the same backend no longer copies without end: it is refused (`open-vfs`).
+- A rename that only changes case, between two mounts of one host folder, is now carried out instead of
+  returning `Ok` and doing nothing (`open-vfs`).
+- `openvfs-hook`: the view now applies when `virtual_root` is configured with 8.3 short names or through a
+  junction and the program uses that spelling. Before, the program saw, and wrote to, the real folder.
+- `openvfs-winfsp`: the read-only attribute can be cleared again (for the life of the mount); replacing a
+  file under another spelling replaces it; layers that spell a name differently list it once; a rename that only
+  changes case is no longer reported as a collision.
+- `openvfs-sandbox`: `commit`, `discard` and the other commands that take no arguments refuse them, so
+  `commit --help` no longer commits.
 - `openvfs-fuse`: `O_APPEND` writes go to the end of the file wherever the cursor is, and a file opened for
   reading before a copy-up sees the writes that follow.
 - `openvfs-hook`: deleting or renaming through a handle no longer changes the file in a layer or the base
