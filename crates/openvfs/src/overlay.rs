@@ -939,6 +939,10 @@ impl FileSystem for OverlayFs {
         })
     }
 
+    fn is_same_entry(&self, a: &VPath, b: &VPath) -> bool {
+        a == b || (sync::read(&self.state).fold && a.eq_ignore_case(b))
+    }
+
     fn has_hidden_entries(&self, path: &VPath) -> Result<bool> {
         let w = sync::read(&self.state);
         if probe(&*self.top, path)?.is_some_and(|m| m.is_dir()) && self.top.has_hidden_entries(path)? {

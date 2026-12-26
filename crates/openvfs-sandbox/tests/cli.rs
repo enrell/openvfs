@@ -144,6 +144,18 @@ fn script_files_with_comments_and_explicit_commit() {
 }
 
 #[test]
+fn an_argument_to_commit_or_discard_does_nothing() {
+    let project = Project::new("args");
+    let before = project.fingerprint();
+    for bad in ["commit --help", "commit README.md", "commit --dry-run", "discard README.md", "exit now"] {
+        let script = format!("write README.md changed; {bad}");
+        let out = sandbox(&[project.path().to_str().unwrap(), "-c", &script, "--apply"], None);
+        assert!(!out.status.success(), "`{bad}` must be refused");
+        assert_eq!(project.fingerprint(), before, "`{bad}` wrote to disk");
+    }
+}
+
+#[test]
 fn parse_errors_exit_with_usage_code() {
     let project = Project::new("parse");
     let out = sandbox(&[project.path().to_str().unwrap(), "-c", "write f 'unterminated"], None);

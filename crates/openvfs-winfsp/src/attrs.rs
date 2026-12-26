@@ -63,6 +63,9 @@ pub struct Attrs {
     /// `FILE_ATTRIBUTE_*` bits. `FILE_ATTRIBUTE_DIRECTORY` is never stored —
     /// it always derives from the backend's file type.
     pub attributes: u32,
+    /// The attributes were set through the mount, so they say whether the file
+    /// is read-only, whatever the backend says.
+    pub chosen: bool,
     /// FILETIME stamps; 0 for "unset" is handled at fill time.
     pub creation_time: u64,
     /// Last access time.
@@ -80,6 +83,7 @@ impl Attrs {
         let write = meta.modified.map_or(default_time, filetime_of);
         Self {
             attributes: default_attributes(meta),
+            chosen: false,
             creation_time: write,
             last_access_time: write,
             last_write_time: write,

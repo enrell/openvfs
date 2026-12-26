@@ -274,7 +274,7 @@ impl Host {
         if meta.is_dir() {
             fa |= attrs::FILE_ATTRIBUTE_DIRECTORY;
         }
-        if self.read_only || meta.read_only {
+        if self.read_only || (meta.read_only && !a.chosen) {
             fa |= attrs::FILE_ATTRIBUTE_READONLY;
         }
         let size = if meta.is_file() { meta.len } else { 0 };
@@ -309,11 +309,12 @@ impl Host {
         Ok(())
     }
 
-    /// `true` when the node itself is marked read-only — either by the
-    /// backend (`Metadata::read_only`) or by a `FILE_ATTRIBUTE_READONLY` flag
-    /// parked in the session side-map.
+    /// `true` when the node itself is marked read-only: by the attributes set
+    /// through this mount, or, until any were set, by the backend
+    /// (`Metadata::read_only`).
     fn file_readonly(&self, path: &VPath, meta: &Metadata) -> bool {
-        meta.read_only || self.attrs.get_or_fill(path, meta).attributes & attrs::FILE_ATTRIBUTE_READONLY != 0
+        let a = self.attrs.get_or_fill(path, meta);
+        a.attributes & attrs::FILE_ATTRIBUTE_READONLY != 0 || (meta.read_only && !a.chosen)
     }
 
     // ------------------------------------------------------------------
@@ -328,14 +329,8 @@ impl Host {
         // open; FILE_WRITE_DATA alone permits positioned writes.
         let append = granted & (FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL) != 0
             && granted & (FILE_WRITE_DATA | FILE_READ_DATA) == 0;
-        let write = granted
-            & (FILE_WRITE_DATA
-                | FILE_APPEND_DATA
-                | FILE_WRITE_EA
-                | FILE_WRITE_ATTRIBUTES
-                | GENERIC_WRITE
-                | GENERIC_ALL)
-            != 0;
+        // Changing attributes writes no data: it must not open the backend file for writing.
+        let write = granted & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL) != 0;
         let mut o = OpenOptions::new();
         o.create = create;
         o.write = write || create; // create needs write through the trait
@@ -478,21 +473,14 @@ impl Host {
             return Err(STATUS_NOT_A_DIRECTORY);
         }
         if meta.is_file() {
-            // A write-capable handle on a read-only file/volume is denied —
-            // like NTFS, `FILE_ATTRIBUTE_READONLY` blocks write opens.
-            if granted
-                & (FILE_WRITE_DATA
-                    | FILE_APPEND_DATA
-                    | FILE_WRITE_EA
-                    | FILE_WRITE_ATTRIBUTES
-                    | GENERIC_WRITE
-                    | GENERIC_ALL)
-                != 0
-            {
+            // Like NTFS, `FILE_ATTRIBUTE_READONLY` blocks opening for data writes
+            // only: the attributes themselves can still be changed.
+            let data = FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL;
+            if granted & (data | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES) != 0 {
                 self.check_writable()?;
-                if self.file_readonly(&real, &meta) {
-                    return Err(STATUS_ACCESS_DENIED);
-                }
+            }
+            if granted & data != 0 && self.file_readonly(&real, &meta) {
+                return Err(STATUS_ACCESS_DENIED);
             }
         }
         // Directories never get a backend `VfsFile` — the trait has no
@@ -518,10 +506,6 @@ impl Host {
         }
         let Some(file) = &h.file else { return Err(STATUS_INVALID_HANDLE) };
         let path = h.path();
-        let meta = self.metadata(&path)?;
-        if self.file_readonly(&path, &meta) {
-            return Err(STATUS_ACCESS_DENIED);
-        }
         lock(file).set_len(0).map_err(|e| status_of_io(e.kind()))?;
         let meta = self.metadata(&path)?; // post-truncate state for FileInfo
         let now = attrs::filetime_now();
@@ -664,6 +648,7 @@ impl Host {
         self.attrs.update(&path, &meta, |a| {
             if file_attributes != attrs::INVALID_FILE_ATTRIBUTES {
                 a.attributes = attrs::sanitize_attributes(file_attributes, meta.is_dir());
+                a.chosen = true;
             }
             if creation_time != 0 {
                 a.creation_time = creation_time;
@@ -692,11 +677,10 @@ impl Host {
             return Err(STATUS_INVALID_PARAMETER);
         }
         let Some(file) = &h.file else { return Err(STATUS_INVALID_HANDLE) };
+        // Whether this handle may write was settled when it was opened; a file
+        // created read-only is still sized through the handle that created it.
         let path = h.path();
         let meta = self.metadata(&path)?;
-        if self.file_readonly(&path, &meta) {
-            return Err(STATUS_ACCESS_DENIED);
-        }
         if is_allocation {
             // Shrinking the allocation below the file size truncates the
             // file (NTFS rules); growing it is a no-op for us — allocation
@@ -739,22 +723,31 @@ impl Host {
     pub fn rename(&self, h: &Handle, new_name: &str, replace_if_exists: bool) -> Result<(), NtStatus> {
         self.check_writable()?;
         let want = Self::vpath(new_name)?;
-        // Existing destination? Without replace rights it is a collision.
-        let target = self.resolve(&want);
-        if let Ok(existing) = &target {
+        let from = h.path();
+        let mut replaced = None;
+        // Existing destination, other than the source itself under another
+        // spelling? Without replace rights it is a collision.
+        if let Ok(existing) = self.resolve(&want)
+            && existing != from
+        {
             if !replace_if_exists {
                 return Err(STATUS_OBJECT_NAME_COLLISION);
             }
-            let meta = self.metadata(existing)?;
+            let meta = self.metadata(&existing)?;
             if meta.is_dir() {
                 return Err(STATUS_ACCESS_DENIED); // can't overwrite a directory
             }
-            if meta.read_only {
+            if self.file_readonly(&existing, &meta) {
                 return Err(STATUS_CANNOT_DELETE);
             }
+            replaced = Some(existing);
         }
-        let from = h.path();
-        let to = self.resolve_for_create(&want)?;
+        let to = match replaced {
+            // Replace the file that is there, under its spelling: renaming onto
+            // the caller's would leave it beside the new one.
+            Some(existing) if fold_path(&existing) != fold_path(&from) => existing,
+            _ => self.resolve_for_create(&want)?,
+        };
         self.fs.rename(&from, &to).map_err(|e| status_of(&e, false))?;
         *write(&h.path) = to.clone();
         self.attrs.rename(&from, &to);
@@ -831,7 +824,11 @@ impl Host {
         let mut items = Vec::with_capacity(entries.len() + 2);
         items.push(listed(".".to_owned(), dir, &self_meta));
         items.push(listed("..".to_owned(), &parent, &parent_meta));
+        let mut seen = HashSet::new();
         for e in entries {
+            if !seen.insert(fold(&e.name)) {
+                continue; // another layer's spelling of a name already listed
+            }
             if let Ok(m) = self.fs.metadata(&e.path) {
                 items.push(listed(e.name, &e.path, &m));
             }

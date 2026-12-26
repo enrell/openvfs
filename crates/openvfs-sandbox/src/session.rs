@@ -125,6 +125,11 @@ impl<W: Write> Session<W> {
     /// Runs one parsed command line.
     pub fn exec(&mut self, argv: &[String]) -> CmdResult<Flow> {
         let Some((cmd, rest)) = argv.split_first() else { return Ok(Flow::Continue) };
+        // These act on everything: an argument (`commit a.txt`, `commit --help`)
+        // means the user expects something else, so nothing is done.
+        if matches!(cmd.as_str(), "pwd" | "status" | "st" | "commit" | "discard" | "reset" | "exit" | "quit") {
+            Args::parse(rest, &[], &[])?.arity(0, 0, &format!("{cmd} (takes no arguments)"))?;
+        }
         match cmd.as_str() {
             "help" | "?" => writeln!(self.out, "{HELP}")?,
             "pwd" => writeln!(self.out, "{}", self.cwd)?,

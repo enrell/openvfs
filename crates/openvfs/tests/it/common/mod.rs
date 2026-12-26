@@ -4,6 +4,7 @@
 //! * [`Rng`] — a tiny seeded PRNG, so every randomized test is reproducible;
 //! * [`Tree`] / [`snapshot`] / [`populate`] — whole-file-system comparisons;
 //! * [`fixtures`] — every backend configuration under test;
+//! * [`host_tree`] — a host folder with links, odd names and permissions;
 //! * [`model`] — random operations and their canonical outcomes;
 //! * [`faulty`] — fault injection.
 
@@ -11,6 +12,7 @@
 
 pub mod faulty;
 pub mod fixtures;
+pub mod host_tree;
 pub mod model;
 
 use std::collections::BTreeMap;

@@ -87,6 +87,10 @@ impl<F: FileSystem> FileSystem for ReadOnlyFs<F> {
         self.inner.host_location(path)
     }
 
+    fn is_same_entry(&self, a: &VPath, b: &VPath) -> bool {
+        self.inner.is_same_entry(a, b)
+    }
+
     fn exists(&self, path: &VPath) -> bool {
         self.inner.exists(path)
     }

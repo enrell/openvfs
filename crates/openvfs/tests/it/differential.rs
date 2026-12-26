@@ -131,6 +131,85 @@ macro_rules! differential {
 
 for_each_fixture!(differential);
 
+/// The same histories with every name in every operation spelled in a random
+/// case. A backend that ignores case must answer as the reference does to the
+/// canonical spelling, up to the case of the names it shows.
+fn run_recased(name: &str, build: Builder) {
+    for seed in seeds() {
+        let steps = env_knob("OPENVFS_DIFF_STEPS", 70);
+        let mut rng = Rng::new(seed);
+        let initial = model::random_tree(&mut rng, 30);
+        let reference_fs = Arc::new(MemoryFs::new());
+        populate(&*reference_fs, &initial);
+        let reference = Vfs::from(reference_fs);
+        let fixture = build(&initial);
+        let subject = Vfs::from_arc(Arc::clone(&fixture.fs));
+
+        let mut history = String::new();
+        for step in 0..steps {
+            let op = model::random_op(&mut rng);
+            let recased = op.map_paths(|path| recase(&mut rng, path));
+            let expected = folded_outcome(&reference, &op);
+            let actual = folded_outcome(&subject, &recased);
+            let _ = writeln!(history, "  #{step:<3} {recased:?} => {expected}");
+            assert!(
+                expected == actual,
+                "{name}: outcome mismatch at step {step}, seed {seed}\n reference: {expected}\n   {name}: {actual}\n\
+                 history:\n{history}"
+            );
+            assert_trees_eq(
+                &folded(&snapshot(&**reference.backend())),
+                &folded(&snapshot(&*fixture.fs)),
+                &format!("{name}: after step {step}, seed {seed}\nhistory:\n{history}"),
+            );
+        }
+        for (lower, original) in &fixture.immutable {
+            assert_trees_eq(original, &snapshot(&**lower), &format!("{name}: a lower layer was modified, seed {seed}"));
+        }
+    }
+}
+
+fn recase(rng: &mut Rng, path: &str) -> String {
+    path.chars()
+        .map(|c| match c {
+            'a' | 'b' | 'B' | 'ç' | 'Ç' if rng.chance(50) => {
+                if c.is_lowercase() { c.to_uppercase().next() } else { c.to_lowercase().next() }.unwrap()
+            }
+            c => c,
+        })
+        .collect()
+}
+
+fn folded_outcome(vfs: &Vfs, op: &model::Op) -> String {
+    if let model::Op::ReadDir(path) = op
+        && let Ok(entries) = vfs.read_dir(path)
+    {
+        // A listing is sorted by the names as spelled.
+        let mut names: Vec<_> = entries.iter().map(|e| (e.name.to_lowercase(), e.is_dir())).collect();
+        names.sort();
+        return format!("ok {names:?}");
+    }
+    model::apply(vfs, op).to_lowercase()
+}
+
+fn folded(tree: &common::Tree) -> common::Tree {
+    tree.iter().map(|(path, entry)| (path.to_lowercase(), entry.clone())).collect()
+}
+
+macro_rules! recased {
+    ($($test:ident => $fixture:ident),* $(,)?) => {
+        $( #[test] fn $test() {
+            common::within(watchdog(), || run_recased(stringify!($fixture), common::fixtures::$fixture));
+        } )*
+    };
+}
+
+recased!(
+    casefold_memory_any_case => casefold_memory,
+    casefold_physical_any_case => casefold_physical,
+    overlay_casefold_any_case => overlay_casefold,
+);
+
 /// The generator itself must produce interesting histories, or the suite
 /// above proves little.
 #[test]

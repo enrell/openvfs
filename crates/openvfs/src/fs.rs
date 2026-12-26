@@ -377,6 +377,13 @@ pub trait FileSystem: Send + Sync {
         None
     }
 
+    /// `true` if `a` and `b` name one file or directory: another spelling on a
+    /// backend that ignores case, another mount of the same thing, or a hard
+    /// link. Recursive copies ask this so as not to copy a folder into itself.
+    fn is_same_entry(&self, a: &VPath, b: &VPath) -> bool {
+        a == b || crate::ops::same_host_file(self.host_location(a), self.host_location(b))
+    }
+
     /// `true` if `path` exists. Errors other than "missing" also yield `false`;
     /// use [`crate::Vfs::try_exists`] to tell them apart.
     fn exists(&self, path: &VPath) -> bool {
@@ -425,6 +432,9 @@ impl<T: FileSystem + ?Sized> FileSystem for Arc<T> {
     }
     fn host_location(&self, path: &VPath) -> Option<std::path::PathBuf> {
         (**self).host_location(path)
+    }
+    fn is_same_entry(&self, a: &VPath, b: &VPath) -> bool {
+        (**self).is_same_entry(a, b)
     }
     fn exists(&self, path: &VPath) -> bool {
         (**self).exists(path)
