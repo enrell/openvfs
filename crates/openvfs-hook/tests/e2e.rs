@@ -101,11 +101,25 @@ fn parse(out_path: &Path) -> HashMap<String, String> {
         .collect()
 }
 
-/// The cdylib cargo built along with this test: it sits next to the test binary.
+/// The hook DLL. Cargo tells a test where the binaries are but not where a
+/// cdylib ends up, so ask it: the build has nothing to do when the DLL is there.
 fn hook_dll() -> PathBuf {
-    let dll = std::env::current_exe().unwrap().with_file_name("openvfs_hook.dll");
-    assert!(dll.is_file(), "openvfs_hook.dll was not built: {}", dll.display());
-    dll
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut build = Command::new(cargo);
+    build.args(["build", "-p", "openvfs-hook", "--lib", "--message-format=json"]);
+    if !cfg!(debug_assertions) {
+        build.arg("--release");
+    }
+    let output = build.current_dir(env!("CARGO_MANIFEST_DIR")).output().expect("run cargo build");
+    assert!(output.status.success(), "cargo build failed:\n{}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|message| message["filenames"].as_array().cloned())
+        .flatten()
+        .filter_map(|file| file.as_str().map(PathBuf::from))
+        .find(|file| file.file_name().is_some_and(|name| name == "openvfs_hook.dll"))
+        .expect("cargo build reported no openvfs_hook.dll")
 }
 
 fn assert_shared_view(lines: &HashMap<String, String>) {
