@@ -8,8 +8,22 @@
 
 use std::cell::Cell;
 
+use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+
 thread_local! {
     static DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Runs `f`, leaving the thread's last-error code as it was. Touching a
+/// thread-local can reset it (windows-gnu emulates them with `TlsGetValue`),
+/// and both the code we probe with and our caller read it afterwards.
+fn keeping_last_error<T>(f: impl FnOnce() -> T) -> T {
+    // SAFETY: reading this thread's last-error slot has no preconditions.
+    let code = unsafe { GetLastError() };
+    let out = f();
+    // SAFETY: as above, for writing it.
+    unsafe { SetLastError(code) };
+    out
 }
 
 /// RAII guard; while it is alive this thread is "inside" the hook layer.
@@ -19,7 +33,7 @@ pub struct Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        keeping_last_error(|| DEPTH.with(|d| d.set(d.get().saturating_sub(1))));
     }
 }
 
@@ -27,12 +41,14 @@ impl Drop for Guard {
 /// the hook layer — callers must then call the original function directly.
 #[must_use]
 pub fn enter() -> Option<Guard> {
-    DEPTH.with(|d| {
-        if d.get() == 0 {
-            d.set(1);
-            Some(Guard { _private: () })
-        } else {
-            None
-        }
+    keeping_last_error(|| {
+        DEPTH.with(|d| {
+            if d.get() == 0 {
+                d.set(1);
+                Some(Guard { _private: () })
+            } else {
+                None
+            }
+        })
     })
 }

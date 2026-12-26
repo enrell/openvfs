@@ -138,6 +138,19 @@ impl MountFs {
     }
 }
 
+/// Re-expresses the backend's paths in an error about a two-path operation.
+fn outer(err: VfsError, (src, from): (&Route, &VPath), (dst, to): (&Route, &VPath)) -> VfsError {
+    err.map_paths(|p| {
+        if p == dst.inner {
+            to.clone()
+        } else if p == src.inner {
+            from.clone()
+        } else {
+            dst.mount.concat(&p)
+        }
+    })
+}
+
 /// Every mount point strictly below `path`.
 ///
 /// The table is ordered by raw bytes, so those mount points are one contiguous
@@ -238,10 +251,15 @@ impl FileSystem for MountFs {
         }
         let src = self.route_or_not_found(from)?;
         let dst = self.route_or_not_found(to)?;
-        if src.mount != dst.mount {
-            return Err(VfsError::CrossDevice { from: from.clone(), to: to.clone() });
+        if src.mount == dst.mount {
+            return src.wrap(src.fs.rename(&src.inner, &dst.inner));
         }
-        src.wrap(src.fs.rename(&src.inner, &dst.inner))
+        // One backend mounted twice moves the entry itself; copying it over
+        // itself and deleting "the original" would destroy it.
+        if Arc::ptr_eq(&src.fs, &dst.fs) {
+            return src.fs.rename(&src.inner, &dst.inner).map_err(|e| outer(e, (&src, from), (&dst, to)));
+        }
+        Err(VfsError::CrossDevice { from: from.clone(), to: to.clone() })
     }
 
     fn copy_file(&self, from: &VPath, to: &VPath) -> Result<u64> {
@@ -263,7 +281,35 @@ impl FileSystem for MountFs {
         if src.mount == dst.mount {
             return src.wrap(src.fs.copy_file(&src.inner, &dst.inner));
         }
+        if Arc::ptr_eq(&src.fs, &dst.fs) {
+            return src.fs.copy_file(&src.inner, &dst.inner).map_err(|e| outer(e, (&src, from), (&dst, to)));
+        }
+        if ops::same_host_file(src.fs.host_location(&src.inner), dst.fs.host_location(&dst.inner)) {
+            return Err(VfsError::InvalidInput(msg::SAME_FILE));
+        }
         ops::stream_copy(self, from, self, to)
+    }
+
+    fn replace_file(&self, staged: &VPath, target: &VPath) -> Result<()> {
+        if self.is_structural(staged) || self.is_structural(target) {
+            return Err(VfsError::IsADirectory(target.clone()));
+        }
+        let src = self.route_or_not_found(staged)?;
+        let dst = self.route_or_not_found(target)?;
+        if src.mount != dst.mount {
+            return Err(VfsError::CrossDevice { from: staged.clone(), to: target.clone() });
+        }
+        src.fs.replace_file(&src.inner, &dst.inner).map_err(|e| outer(e, (&src, staged), (&dst, target)))
+    }
+
+    fn has_hidden_entries(&self, path: &VPath) -> Result<bool> {
+        let Some(r) = self.route(path) else { return Ok(false) };
+        r.wrap(r.fs.has_hidden_entries(&r.inner))
+    }
+
+    fn host_location(&self, path: &VPath) -> Option<std::path::PathBuf> {
+        let r = self.route(path)?;
+        r.fs.host_location(&r.inner)
     }
 
     fn open(&self, path: &VPath, options: &OpenOptions) -> Result<Box<dyn VfsFile>> {

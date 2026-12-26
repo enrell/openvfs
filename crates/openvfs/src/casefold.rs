@@ -341,6 +341,29 @@ impl<F: FileSystem> FileSystem for CaseFoldFs<F> {
         })
     }
 
+    fn replace_file(&self, staged: &VPath, target: &VPath) -> Result<()> {
+        self.change(|| {
+            let real_staged = self.walk(staged).into_path();
+            let real_target = self.walk(target).into_path();
+            self.inner
+                .replace_file(&real_staged, &real_target)
+                .map_err(|e| back2(e, (&real_staged, staged), (&real_target, target)))
+        })
+    }
+
+    fn has_hidden_entries(&self, path: &VPath) -> Result<bool> {
+        match self.lookup(path) {
+            Walk::Found(real) | Walk::Ask(real) => {
+                self.inner.has_hidden_entries(&real).map_err(|e| back(e, &real, path))
+            }
+            Walk::Missing(_, missing) => Err(missing.error(path)),
+        }
+    }
+
+    fn host_location(&self, path: &VPath) -> Option<std::path::PathBuf> {
+        self.inner.host_location(&self.lookup(path).into_path())
+    }
+
     fn open(&self, path: &VPath, options: &OpenOptions) -> Result<Box<dyn VfsFile>> {
         options.validate()?;
         if options.create || options.create_new {

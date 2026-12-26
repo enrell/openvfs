@@ -350,6 +350,33 @@ pub trait FileSystem: Send + Sync {
         crate::ops::stream_copy(self, from, self, to)
     }
 
+    /// Gives `target` the contents of `staged`, a file the caller has just
+    /// written next to it, and removes `staged`. This is how a file is replaced
+    /// without ever being truncated: readers see the old bytes or the new ones.
+    ///
+    /// The default is a plain [`FileSystem::rename`]. A backend whose files have
+    /// attributes of their own keeps the target's and applies the rules of
+    /// writing into it (a read-only target is refused).
+    fn replace_file(&self, staged: &VPath, target: &VPath) -> Result<()> {
+        self.rename(staged, target)
+    }
+
+    /// `true` if the tree at `path` holds entries that [`FileSystem::read_dir`]
+    /// does not list. Copying such a tree leaves them behind, so anything that
+    /// then removes the original asks first.
+    fn has_hidden_entries(&self, path: &VPath) -> Result<bool> {
+        let _ = path;
+        Ok(false)
+    }
+
+    /// Where `path` is (or would be) on the host, for backends that map onto a
+    /// host directory. Used to notice that two paths are one and the same file,
+    /// e.g. through two mounts of one folder.
+    fn host_location(&self, path: &VPath) -> Option<std::path::PathBuf> {
+        let _ = path;
+        None
+    }
+
     /// `true` if `path` exists. Errors other than "missing" also yield `false`;
     /// use [`crate::Vfs::try_exists`] to tell them apart.
     fn exists(&self, path: &VPath) -> bool {
@@ -389,6 +416,15 @@ impl<T: FileSystem + ?Sized> FileSystem for Arc<T> {
     }
     fn copy_file(&self, from: &VPath, to: &VPath) -> Result<u64> {
         (**self).copy_file(from, to)
+    }
+    fn replace_file(&self, staged: &VPath, target: &VPath) -> Result<()> {
+        (**self).replace_file(staged, target)
+    }
+    fn has_hidden_entries(&self, path: &VPath) -> Result<bool> {
+        (**self).has_hidden_entries(path)
+    }
+    fn host_location(&self, path: &VPath) -> Option<std::path::PathBuf> {
+        (**self).host_location(path)
     }
     fn exists(&self, path: &VPath) -> bool {
         (**self).exists(path)

@@ -75,6 +75,18 @@ impl<F: FileSystem> FileSystem for ReadOnlyFs<F> {
         self.inner.open(path, options)
     }
 
+    fn replace_file(&self, _staged: &VPath, target: &VPath) -> Result<()> {
+        Err(VfsError::ReadOnly(target.clone()))
+    }
+
+    fn has_hidden_entries(&self, path: &VPath) -> Result<bool> {
+        self.inner.has_hidden_entries(path)
+    }
+
+    fn host_location(&self, path: &VPath) -> Option<std::path::PathBuf> {
+        self.inner.host_location(path)
+    }
+
     fn exists(&self, path: &VPath) -> bool {
         self.inner.exists(path)
     }

@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
+use crate::casefold::CaseFoldFs;
 use crate::error::{Result, VfsError};
 use crate::fs::{DirEntry, FileSystem, FileType, Metadata, Missing, OpenOptions, VfsFile, classify_missing, msg};
 use crate::ops;
@@ -53,10 +54,18 @@ use crate::sync;
 /// Concurrent modification of the *lower* layers through other handles is not
 /// coordinated with the overlay and gives unspecified (but memory-safe) results.
 pub struct OverlayFs {
+    /// The layers as they were passed in.
     upper: Arc<dyn FileSystem>,
     lowers: Vec<Arc<dyn FileSystem>>,
+    /// The layers as looked into: wrapped to ignore case when the overlay does.
+    top: Arc<dyn FileSystem>,
+    below: Vec<Arc<dyn FileSystem>>,
+    /// The wrappers around the lowers, to drop their listings when those may have changed.
+    folded_lowers: Vec<Arc<Folded>>,
     /// The whiteouts, doubling as the lock that serializes structural changes.
     state: RwLock<Whiteouts>,
+    /// Held by [`OverlayFs::commit`], which stages under names it reuses.
+    committing: Mutex<()>,
     /// `path -> metadata` for content that came from a lower layer (an error =
     /// known missing). Lowers do not change while an overlay is live, so these
     /// entries are only dropped when a write touches the overlay. This is what
@@ -65,6 +74,40 @@ pub struct OverlayFs {
     meta_cache: RwLock<HashMap<VPath, Result<Metadata, Missing>>>,
     /// Merged listings, same invalidation policy.
     dir_cache: RwLock<HashMap<VPath, Arc<Vec<DirEntry>>>>,
+}
+
+type Folded = CaseFoldFs<Arc<dyn FileSystem>>;
+
+/// What one level of the merged tree holds now, and what the lowers held under
+/// that name (with their spelling of it).
+type Row = (Option<FileType>, Option<(String, FileType)>);
+
+/// Adds a layer's entries on top of `merged`. Ignoring case, a name that only
+/// differs in case from one underneath is the same entry: the spelling below is
+/// kept and the kind on top wins. Names within one layer are never merged.
+fn merge_layer(merged: &mut BTreeMap<String, FileType>, fold: bool, layer: Vec<DirEntry>) {
+    if !fold {
+        merged.extend(layer.into_iter().map(|e| (e.name, e.file_type)));
+        return;
+    }
+    let below: HashMap<String, String> = merged.keys().map(|n| (n.to_lowercase(), n.clone())).collect();
+    for e in layer {
+        let name = match below.get(&e.name.to_lowercase()) {
+            Some(spelled) if !merged.contains_key(&e.name) => spelled.clone(),
+            _ => e.name,
+        };
+        merged.insert(name, e.file_type);
+    }
+}
+
+/// Deletes whatever `target` has at `path`, if anything.
+fn delete(target: &dyn FileSystem, path: &VPath) -> Result<()> {
+    match target.metadata(path) {
+        Ok(meta) if meta.is_dir() => target.remove_dir_all(path),
+        Ok(_) => target.remove_file(path),
+        Err(VfsError::NotFound(_)) => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// One difference between an overlay and its lower layers.
@@ -228,20 +271,35 @@ impl OverlayFs {
     #[must_use]
     pub fn with_layers(upper: Arc<dyn FileSystem>, lowers: Vec<Arc<dyn FileSystem>>) -> Self {
         Self {
+            top: upper.clone(),
+            below: lowers.clone(),
+            folded_lowers: Vec::new(),
             upper,
             lowers,
             state: RwLock::new(Whiteouts::default()),
+            committing: Mutex::new(()),
             meta_cache: RwLock::new(HashMap::new()),
             dir_cache: RwLock::new(HashMap::new()),
         }
     }
 
-    /// Treats paths as case-insensitive, as the layers are on Windows: a
-    /// removed or renamed lower file stays hidden whatever spelling asks for
-    /// it. Off by default (paths are case-sensitive).
+    /// Treats paths as case-insensitive, as the layers are on Windows. Every
+    /// spelling reaches the same entry, layers that spell a name differently
+    /// merge into one (spelled as the lowest layer has it), and a removed or
+    /// renamed lower file stays hidden whatever spelling asks for it. Off by
+    /// default (paths are case-sensitive).
     #[must_use]
-    pub fn case_insensitive(self, yes: bool) -> Self {
+    pub fn case_insensitive(mut self, yes: bool) -> Self {
         sync::write(&self.state).fold = yes;
+        self.folded_lowers =
+            if yes { self.lowers.iter().map(|l| Arc::new(Folded::new(l.clone()))).collect() } else { Vec::new() };
+        self.below = if yes {
+            self.folded_lowers.iter().map(|l| l.clone() as Arc<dyn FileSystem>).collect()
+        } else {
+            self.lowers.clone()
+        };
+        self.top = if yes { Arc::new(Folded::new(self.upper.clone())) } else { self.upper.clone() };
+        self.invalidate();
         self
     }
 
@@ -269,6 +327,14 @@ impl OverlayFs {
         sync::write(&self.dir_cache).clear();
     }
 
+    /// Also forgets what was listed in the lowers, after something may have written there.
+    fn forget_lowers(&self) {
+        for lower in &self.folded_lowers {
+            lower.forget();
+        }
+        self.invalidate();
+    }
+
     /// Runs a change to the view under the state lock and drops the caches *before* releasing it.
     ///
     /// Lookups fill the caches while they hold the state lock for reading, so none can store what
@@ -293,7 +359,7 @@ impl OverlayFs {
     /// is empty — e.g. after a file was copied up but rewritten unchanged.
     pub fn is_dirty(&self) -> Result<bool> {
         let w = sync::read(&self.state);
-        Ok(!w.set.is_empty() || !self.upper.read_dir(&VPath::root())?.is_empty())
+        Ok(!w.set.is_empty() || !self.top.read_dir(&VPath::root())?.is_empty())
     }
 
     /// Computes every difference between the merged view and the lowers.
@@ -316,46 +382,89 @@ impl OverlayFs {
     /// For an exact result, `target` should hold what the lowers hold — with a
     /// single lower, pass the lower itself to "save" the overlay.
     ///
+    /// Files are replaced rather than rewritten ([`FileSystem::replace_file`]),
+    /// and removals come last, once the new content is in place. The exception
+    /// is what stands in the way of a new path (a file becoming a folder, a
+    /// rename that only changes case): that is removed just before its
+    /// replacement is written.
+    ///
+    /// A removed folder that holds entries the view never showed, such as host
+    /// symlinks, fails the whole commit with [`VfsError::HiddenEntries`] before
+    /// anything is touched.
+    ///
     /// The replay is **idempotent but not atomic**: if it fails midway,
-    /// `target` holds a prefix of the change set and the overlay is unchanged,
-    /// so calling `commit` again finishes the job.
+    /// `target` holds part of the change set and the overlay is unchanged, so
+    /// calling `commit` again finishes the job.
     pub fn commit(&self, target: &dyn FileSystem) -> Result<Vec<Change>> {
+        let _one_at_a_time = self.committing.lock().unwrap_or_else(PoisonError::into_inner);
         let w = sync::read(&self.state);
         let mut changes = Vec::new();
         self.diff_dir(&w, &VPath::root(), &mut changes)?;
+
         for change in &changes {
-            match change {
-                Change::Removed { path, .. } => match target.metadata(path) {
-                    Ok(meta) if meta.is_dir() => target.remove_dir_all(path)?,
-                    Ok(_) => target.remove_file(path)?,
-                    Err(VfsError::NotFound(_)) => {}
+            if let Change::Removed { path, kind: FileType::Dir } = change {
+                match target.has_hidden_entries(path) {
+                    Ok(true) => return Err(VfsError::HiddenEntries(path.clone())),
+                    Ok(false) | Err(VfsError::NotFound(_) | VfsError::NotADirectory(_)) => {}
                     Err(e) => return Err(e),
-                },
+                }
+            }
+        }
+
+        let result = self.apply(&w, &changes, target);
+        drop(w);
+        self.forget_lowers(); // `target` is often one of them
+        result.map(|()| changes)
+    }
+
+    /// The writing half of [`OverlayFs::commit`].
+    fn apply(&self, w: &Whiteouts, changes: &[Change], target: &dyn FileSystem) -> Result<()> {
+        // Removed paths that a new one takes the place of. Compared ignoring
+        // case whatever the overlay does, because the target may ignore it.
+        let mut in_the_way: HashMap<_, Vec<&VPath>> = HashMap::new();
+        for change in changes {
+            if let Change::Removed { path, .. } = change {
+                in_the_way.entry(path.folded()).or_default().push(path);
+            }
+        }
+        for change in changes {
+            if let Change::Added { path, .. } = change {
+                for old in in_the_way.remove(&path.folded()).unwrap_or_default() {
+                    delete(target, old)?;
+                }
+            }
+            match change {
+                Change::Removed { .. } => {}
                 Change::Added { path, kind: FileType::Dir } => match target.create_dir(path) {
                     Ok(()) => {}
                     Err(VfsError::AlreadyExists(_)) if target.metadata(path)?.is_dir() => {}
                     Err(e) => return Err(e),
                 },
                 Change::Added { path, kind: FileType::File } | Change::Modified { path } => {
-                    let mut reader = self.open_in(&w, path, OpenOptions::reading())?;
-                    let mut writer = target.open(path, &OpenOptions::writing())?;
-                    io::copy(&mut reader, &mut writer)
-                        .and_then(|_| writer.flush())
-                        .map_err(|e| VfsError::from_io(path, e))?;
+                    let mut reader = self.open_in(w, path, OpenOptions::reading())?;
+                    ops::replace_resumably(&mut reader, target, path)?;
                 }
             }
         }
-        Ok(changes)
+        for change in changes {
+            if let Change::Removed { path, .. } = change
+                && in_the_way.contains_key(&path.folded())
+            {
+                delete(target, path)?;
+            }
+        }
+        Ok(())
     }
 
     /// Discards every pending change: empties the upper layer and forgets whiteouts.
     pub fn reset(&self) -> Result<()> {
+        self.forget_lowers();
         self.change(|w| {
-            for entry in self.upper.read_dir(&VPath::root())? {
+            for entry in self.top.read_dir(&VPath::root())? {
                 if entry.is_dir() {
-                    self.upper.remove_dir_all(&entry.path)?;
+                    self.top.remove_dir_all(&entry.path)?;
                 } else {
-                    self.upper.remove_file(&entry.path)?;
+                    self.top.remove_file(&entry.path)?;
                 }
             }
             w.set.clear();
@@ -367,7 +476,7 @@ impl OverlayFs {
 
     /// The lowers as they were, ignoring whiteouts.
     fn base_lookup(&self, path: &VPath) -> Result<Option<(usize, Metadata)>> {
-        for (layer, lower) in self.lowers.iter().enumerate() {
+        for (layer, lower) in self.below.iter().enumerate() {
             if let Some(meta) = probe(&**lower, path)? {
                 return Ok(Some((layer, meta)));
             }
@@ -381,14 +490,14 @@ impl OverlayFs {
     }
 
     fn locate(&self, w: &Whiteouts, path: &VPath) -> Result<Option<Location>> {
-        if let Some(meta) = probe(&*self.upper, path)? {
+        if let Some(meta) = probe(&*self.top, path)? {
             return Ok(Some(Location::Upper(meta)));
         }
         Ok(self.lower_lookup(w, path)?.map(|(layer, meta)| Location::Lower(layer, meta)))
     }
 
     fn in_upper(&self, path: &VPath) -> Result<bool> {
-        Ok(probe(&*self.upper, path)?.is_some())
+        Ok(probe(&*self.top, path)?.is_some())
     }
 
     fn missing(&self, w: &Whiteouts, path: &VPath) -> VfsError {
@@ -406,13 +515,11 @@ impl OverlayFs {
     }
 
     /// Union of the lower listings for `dir`, ignoring whiteouts.
-    fn base_read_dir(&self, dir: &VPath) -> Result<BTreeMap<String, FileType>> {
+    fn base_read_dir(&self, fold: bool, dir: &VPath) -> Result<BTreeMap<String, FileType>> {
         let mut merged = BTreeMap::new();
-        for lower in self.lowers.iter().rev() {
+        for lower in self.below.iter().rev() {
             if probe(&**lower, dir)?.is_some_and(|m| m.is_dir()) {
-                for entry in lower.read_dir(dir)? {
-                    merged.insert(entry.name, entry.file_type);
-                }
+                merge_layer(&mut merged, fold, lower.read_dir(dir)?);
             }
         }
         Ok(merged)
@@ -426,11 +533,11 @@ impl OverlayFs {
         };
         let mut merged = BTreeMap::new();
         if !w.hides(path) {
-            let lower = self.base_read_dir(path)?;
+            let lower = self.base_read_dir(w.fold, path)?;
             merged.extend(lower.into_iter().filter(|(name, _)| !w.contains(&path.child(name))));
         }
         if in_upper {
-            merged.extend(self.upper.read_dir(path)?.into_iter().map(|e| (e.name, e.file_type)));
+            merge_layer(&mut merged, w.fold, self.top.read_dir(path)?);
         }
         Ok(merged.into_iter().map(|(name, file_type)| DirEntry { path: path.child(&name), name, file_type }).collect())
     }
@@ -447,7 +554,7 @@ impl OverlayFs {
             missing.push(ancestor);
         }
         for d in missing.into_iter().rev() {
-            match self.upper.create_dir(&d) {
+            match self.top.create_dir(&d) {
                 Ok(()) | Err(VfsError::AlreadyExists(_)) => {}
                 Err(e) => return Err(e),
             }
@@ -461,21 +568,53 @@ impl OverlayFs {
     fn copy_into_upper(&self, source: &dyn FileSystem, from: &VPath, to: &VPath) -> Result<()> {
         let parent = to.parent().unwrap_or_else(VPath::root);
         self.ensure_upper_dir(&parent)?;
-        let name = to.file_name().unwrap_or("root");
-        let mut tmp = None;
-        for n in 0u32.. {
-            let candidate = parent.child(&format!(".{name}.{}-{n}.openvfs-copyup", std::process::id()));
-            if !self.in_upper(&candidate)? {
-                tmp = Some(candidate);
-                break;
+        let tmp = loop {
+            let tmp = ops::temp_sibling(to, "copyup");
+            if !self.in_upper(&tmp)? {
+                break tmp;
             }
-        }
-        let tmp = tmp.expect("an unused temporary name exists");
-        let result = ops::stream_copy(source, from, &*self.upper, &tmp).and_then(|_| self.upper.rename(&tmp, to));
+        };
+        let result = (|| {
+            let mut reader = source.open(from, &OpenOptions::reading())?;
+            let mut writer = self.top.open(&tmp, &OpenOptions::new().write(true).create_new(true))?;
+            io::copy(&mut reader, &mut writer).and_then(|_| writer.flush()).map_err(|e| VfsError::from_io(to, e))?;
+            drop(writer);
+            self.top.rename(&tmp, to)
+        })();
         if result.is_err() {
-            let _ = self.upper.remove_file(&tmp); // best effort
+            let _ = self.top.remove_file(&tmp); // best effort
         }
         result.map_err(|e| e.with_path(to))
+    }
+
+    /// Makes the upper layer hold everything visible at `path`.
+    fn materialize(&self, w: &Whiteouts, path: &VPath) -> Result<()> {
+        match self.locate(w, path)? {
+            Some(loc) if loc.is_dir() => {
+                self.ensure_upper_dir(path)?;
+                for entry in self.read_dir_in(w, path)? {
+                    self.materialize(w, &entry.path)?;
+                }
+                Ok(())
+            }
+            Some(Location::Lower(layer, _)) => self.copy_into_upper(&*self.below[layer], path, path),
+            Some(Location::Upper(_)) => Ok(()),
+            None => Err(self.missing(w, path)),
+        }
+    }
+
+    /// A rename that only changes case, when the overlay ignores it: the entry
+    /// stays where it is under a new spelling.
+    fn recase_in(&self, w: &mut Whiteouts, from: &VPath, to: &VPath) -> Result<()> {
+        let parent = from.parent().unwrap_or_else(VPath::root);
+        let target = parent.child(to.file_name().unwrap_or_default());
+        self.materialize(w, from)?;
+        self.top.rename(from, &target)?;
+        // Hiding the lowers' spelling leaves the upper's as the only one.
+        if self.lower_lookup(w, from)?.is_some() {
+            w.hide(from);
+        }
+        Ok(())
     }
 
     // --- mutations (callers hold the state lock for writing) ----------------
@@ -487,7 +626,7 @@ impl OverlayFs {
         let parent = self.require_parent_dir(w, path)?;
         self.ensure_upper_dir(&parent)?;
         // If `path` was whited out it stays hidden: the new directory is opaque.
-        self.upper.create_dir(path)
+        self.top.create_dir(path)
     }
 
     fn remove_file_in(&self, w: &mut Whiteouts, path: &VPath) -> Result<()> {
@@ -497,7 +636,7 @@ impl OverlayFs {
             Some(_) => {}
         }
         if self.in_upper(path)? {
-            self.upper.remove_file(path)?;
+            self.top.remove_file(path)?;
         }
         if self.lower_lookup(w, path)?.is_some() {
             w.hide(path);
@@ -518,7 +657,7 @@ impl OverlayFs {
             return Err(VfsError::DirectoryNotEmpty(path.clone()));
         }
         if self.in_upper(path)? {
-            self.upper.remove_dir_all(path)?;
+            self.top.remove_dir_all(path)?;
         }
         // One whiteout hides the whole lower subtree: O(upper subtree), not O(tree).
         if self.lower_lookup(w, path)?.is_some() {
@@ -537,7 +676,11 @@ impl OverlayFs {
         if from == to {
             return Ok(());
         }
-        if src.is_dir() && to.starts_with(from) {
+        if w.fold && from.eq_ignore_case(to) {
+            return self.recase_in(w, from, to);
+        }
+        let inside = if w.fold { to.ancestors().any(|a| a.eq_ignore_case(from)) } else { to.starts_with(from) };
+        if src.is_dir() && inside {
             return Err(VfsError::InvalidInput(msg::INTO_ITSELF));
         }
         let to_parent = self.require_parent_dir(w, to)?;
@@ -556,9 +699,9 @@ impl OverlayFs {
             match src {
                 Location::Upper(_) => {
                     self.ensure_upper_dir(&to_parent)?;
-                    self.upper.rename(from, to)?;
+                    self.top.rename(from, to)?;
                 }
-                Location::Lower(layer, _) => self.copy_into_upper(&*self.lowers[layer], from, to)?,
+                Location::Lower(layer, _) => self.copy_into_upper(&*self.below[layer], from, to)?,
             }
             if from_in_lower {
                 w.hide(from);
@@ -569,7 +712,7 @@ impl OverlayFs {
         if !from_in_lower {
             // Fast path: the directory lives only in the upper layer.
             self.ensure_upper_dir(&to_parent)?;
-            return self.upper.rename(from, to);
+            return self.top.rename(from, to);
         }
         // Lower content can't be moved: copy it up under the new name, then hide
         // the old one. On failure, roll the partial copy back (`to` was free).
@@ -588,7 +731,7 @@ impl OverlayFs {
             Some(loc) if loc.is_dir() => return Err(VfsError::IsADirectory(from.clone())),
             Some(loc) => loc,
         };
-        if from == to {
+        if from == to || (w.fold && from.eq_ignore_case(to)) {
             return Err(VfsError::InvalidInput(msg::SAME_FILE));
         }
         let parent = self.require_parent_dir(w, to)?;
@@ -597,8 +740,8 @@ impl OverlayFs {
         }
         self.ensure_upper_dir(&parent)?;
         match src {
-            Location::Upper(_) => self.upper.copy_file(from, to),
-            Location::Lower(layer, _) => ops::stream_copy(&*self.lowers[layer], from, &*self.upper, to),
+            Location::Upper(_) => self.top.copy_file(from, to),
+            Location::Lower(layer, _) => ops::stream_copy(&*self.below[layer], from, &*self.top, to),
         }
     }
 
@@ -621,26 +764,26 @@ impl OverlayFs {
         }
         if !options.is_write() {
             return match location {
-                Some(Location::Upper(_)) => self.upper.open(path, &options),
-                Some(Location::Lower(layer, _)) => self.lowers[layer].open(path, &options),
+                Some(Location::Upper(_)) => self.top.open(path, &options),
+                Some(Location::Lower(layer, _)) => self.below[layer].open(path, &options),
                 None => Err(self.missing(w, path)),
             };
         }
         match location {
-            Some(Location::Upper(_)) => self.upper.open(path, &options),
+            Some(Location::Upper(_)) => self.top.open(path, &options),
             Some(Location::Lower(..)) if options.create_new => Err(VfsError::AlreadyExists(path.clone())),
             Some(Location::Lower(layer, _)) => {
                 if options.truncate {
                     self.ensure_upper_dir(&path.parent().unwrap_or_else(VPath::root))?; // old bytes not needed
                 } else {
-                    self.copy_into_upper(&*self.lowers[layer], path, path)?; // copy-up
+                    self.copy_into_upper(&*self.below[layer], path, path)?; // copy-up
                 }
-                self.upper.open(path, &OpenOptions { create: true, create_new: false, ..options })
+                self.top.open(path, &OpenOptions { create: true, create_new: false, ..options })
             }
             None if options.create || options.create_new => {
                 let parent = self.require_parent_dir(w, path)?;
                 self.ensure_upper_dir(&parent)?;
-                self.upper.open(path, &options)
+                self.top.open(path, &options)
             }
             None => Err(self.missing(w, path)),
         }
@@ -649,29 +792,50 @@ impl OverlayFs {
     // --- diffing --------------------------------------------------------------
 
     fn diff_dir(&self, w: &Whiteouts, dir: &VPath, out: &mut Vec<Change>) -> Result<()> {
-        let now: BTreeMap<String, FileType> =
-            self.read_dir_in(w, dir)?.into_iter().map(|e| (e.name, e.file_type)).collect();
-        let before = self.base_read_dir(dir)?;
-        let names: BTreeSet<&String> = now.keys().chain(before.keys()).collect();
+        let mut rows: BTreeMap<String, Row> = BTreeMap::new();
+        for (name, kind) in self.base_read_dir(w.fold, dir)? {
+            rows.entry(name.clone()).or_default().1 = Some((name.clone(), kind));
+        }
+        for entry in self.read_dir_in(w, dir)? {
+            rows.entry(entry.name).or_default().0 = Some(entry.file_type);
+        }
+        if w.fold {
+            // An entry that is gone under one spelling and there under another was renamed in case only.
+            let gone: HashMap<String, String> = rows
+                .iter()
+                .filter(|(_, row)| row.0.is_none())
+                .map(|(name, _)| (name.to_lowercase(), name.clone()))
+                .collect();
+            let new: Vec<String> =
+                rows.iter().filter(|(_, row)| row.1.is_none()).map(|(name, _)| name.clone()).collect();
+            for name in new {
+                if let Some(old) = gone.get(&name.to_lowercase())
+                    && let Some(before) = rows.remove(old).and_then(|row| row.1)
+                    && let Some(row) = rows.get_mut(&name)
+                {
+                    row.1 = Some(before);
+                }
+            }
+        }
 
-        for name in names {
-            let path = dir.child(name);
-            match (now.get(name), before.get(name)) {
-                (Some(&kind), None) => self.push_added(w, &path, kind, out)?,
-                (None, Some(&kind)) => out.push(Change::Removed { path, kind }),
-                (Some(FileType::File), Some(FileType::File)) => {
+        for (name, row) in rows {
+            let path = dir.child(&name);
+            match row {
+                (Some(kind), None) => self.push_added(w, &path, kind, out)?,
+                (None, Some((_, kind))) => out.push(Change::Removed { path, kind }),
+                (Some(FileType::File), Some((old, FileType::File))) if old == name => {
                     if self.in_upper(&path)? && self.differs_from_base(&path)? {
                         out.push(Change::Modified { path });
                     }
                 }
-                (Some(FileType::Dir), Some(FileType::Dir)) => {
+                (Some(FileType::Dir), Some((old, FileType::Dir))) if old == name => {
                     // Untouched subtrees are skipped without being read.
                     if self.in_upper(&path)? || w.touches(&path) {
                         self.diff_dir(w, &path, out)?;
                     }
                 }
-                (Some(&now_kind), Some(&before_kind)) => {
-                    out.push(Change::Removed { path: path.clone(), kind: before_kind });
+                (Some(now_kind), Some((old, before_kind))) => {
+                    out.push(Change::Removed { path: dir.child(&old), kind: before_kind });
                     self.push_added(w, &path, now_kind, out)?;
                 }
                 (None, None) => unreachable!("name came from one of the two listings"),
@@ -692,11 +856,11 @@ impl OverlayFs {
 
     fn differs_from_base(&self, path: &VPath) -> Result<bool> {
         let Some((layer, base_meta)) = self.base_lookup(path)? else { return Ok(true) };
-        if self.upper.metadata(path)?.len != base_meta.len {
+        if self.top.metadata(path)?.len != base_meta.len {
             return Ok(true);
         }
-        let mut upper = self.upper.open(path, &OpenOptions::reading())?;
-        let mut lower = self.lowers[layer].open(path, &OpenOptions::reading())?;
+        let mut upper = self.top.open(path, &OpenOptions::reading())?;
+        let mut lower = self.below[layer].open(path, &OpenOptions::reading())?;
         same_contents(&mut upper, &mut lower).map(|same| !same).map_err(|e| VfsError::from_io(path, e))
     }
 }
@@ -704,7 +868,7 @@ impl OverlayFs {
 impl fmt::Debug for OverlayFs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OverlayFs")
-            .field("lowers", &self.lowers.len())
+            .field("lowers", &self.below.len())
             .field("whiteouts", &sync::read(&self.state).set.len())
             .finish_non_exhaustive()
     }
@@ -720,7 +884,7 @@ impl FileSystem for OverlayFs {
         let result = match self.locate(&state, path) {
             // Upper content is writable: never cache it.
             Ok(Some(Location::Upper(meta))) => return Ok(meta),
-            Ok(Some(Location::Lower(_, meta))) => Ok(meta.with_read_only(self.upper.is_read_only())),
+            Ok(Some(Location::Lower(_, meta))) => Ok(meta.with_read_only(self.top.is_read_only())),
             // Classified with the whiteouts: a deleted lower file is not an ancestor that exists.
             Ok(None) => Err(self.missing(&state, path)),
             Err(e) => Err(e),
@@ -764,6 +928,32 @@ impl FileSystem for OverlayFs {
         self.change(|w| self.copy_file_in(w, from, to))
     }
 
+    fn replace_file(&self, staged: &VPath, target: &VPath) -> Result<()> {
+        self.change(|w| {
+            // Both in the upper: it knows how to keep the target's attributes.
+            if self.in_upper(staged)? && self.in_upper(target)? && self.lower_lookup(w, staged)?.is_none() {
+                self.top.replace_file(staged, target)
+            } else {
+                self.rename_in(w, staged, target)
+            }
+        })
+    }
+
+    fn has_hidden_entries(&self, path: &VPath) -> Result<bool> {
+        let w = sync::read(&self.state);
+        if probe(&*self.top, path)?.is_some_and(|m| m.is_dir()) && self.top.has_hidden_entries(path)? {
+            return Ok(true);
+        }
+        if !w.hides(path) {
+            for lower in &self.below {
+                if probe(&**lower, path)?.is_some_and(|m| m.is_dir()) && lower.has_hidden_entries(path)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn open(&self, path: &VPath, options: &OpenOptions) -> Result<Box<dyn VfsFile>> {
         options.validate()?;
         if options.is_write() {
@@ -774,6 +964,6 @@ impl FileSystem for OverlayFs {
     }
 
     fn is_read_only(&self) -> bool {
-        self.upper.is_read_only()
+        self.top.is_read_only()
     }
 }

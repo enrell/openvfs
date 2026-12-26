@@ -5,7 +5,7 @@ use std::io;
 use std::sync::Arc;
 
 use crate::error::{Result, VfsError};
-use crate::fs::{DirEntry, FileSystem, Metadata, OpenOptions, VfsFile};
+use crate::fs::{DirEntry, FileSystem, Metadata, OpenOptions, VfsFile, msg};
 use crate::memory::MemoryFs;
 use crate::ops::{self, Walk};
 use crate::path::VPath;
@@ -180,17 +180,35 @@ impl Vfs {
     ///
     /// Moves between mounts fall back to copy + delete, with the same rules as
     /// a plain rename (a directory is never merged into an existing one). That
-    /// fallback is not atomic.
+    /// fallback is not atomic. It moves only what the source lists, so a folder
+    /// holding anything else is refused with [`VfsError::HiddenEntries`], and
+    /// two paths that reach the same host file or folder are left alone.
     pub fn rename(&self, from: impl AsRef<str>, to: impl AsRef<str>) -> Result<()> {
         let (from, to) = (VPath::new(from)?, VPath::new(to)?);
         match self.fs.rename(&from, &to) {
             Err(VfsError::CrossDevice { .. }) => {
                 let src_is_dir = self.fs.metadata(&from)?.is_dir();
+                let locations = self.fs.host_location(&from).zip(self.fs.host_location(&to));
+                // One host entry under two virtual names: there is nothing to
+                // move, and copying it over itself and deleting "the original"
+                // would destroy it.
+                if locations.as_ref().is_some_and(|(src, dst)| crate::physical::same_file(src, dst)) {
+                    return Ok(());
+                }
                 match self.fs.metadata(&to) {
                     Ok(dst) if dst.is_dir() => return Err(VfsError::AlreadyExists(to)),
                     Ok(_) if src_is_dir => return Err(VfsError::NotADirectory(to)),
                     Ok(_) | Err(VfsError::NotFound(_)) => {}
                     Err(e) => return Err(e),
+                }
+                if let Some((src, dst)) = locations
+                    && src_is_dir
+                    && ops::host_contains(Some(src), Some(dst))
+                {
+                    return Err(VfsError::InvalidInput(msg::INTO_ITSELF));
+                }
+                if src_is_dir && self.fs.has_hidden_entries(&from)? {
+                    return Err(VfsError::HiddenEntries(from));
                 }
                 ops::copy_tree(&*self.fs, &from, &*self.fs, &to)?;
                 ops::remove_tree(&*self.fs, &from)

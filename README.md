@@ -187,7 +187,10 @@ that has not been measured yet.
   this is the bottleneck (see [Performance](#performance)).
 - `MemoryFs::rename` and `remove_dir_all` of a directory cost proportionally to the size of the subtree.
 - `read_dir` returns a complete `Vec`; there is no streaming listing and no async API.
-- `OverlayFs::commit` is idempotent but not atomic; a `rename` across mounts is copy + delete.
+- `OverlayFs::commit` is idempotent but not atomic (each file is replaced whole, removals go last); a `rename`
+  across mounts is copy + delete.
+- A folder holding entries the view does not show (symlinks, special files, unsupported names) is not moved or
+  removed by a rename or a commit; `remove_dir_all` still removes it with everything in it.
 - Overlay whiteouts live in memory (`whiteouts()` lets you persist them externally).
 - The virtual model has no symlinks, permissions or extended attributes.
 - Case-insensitive hosts (Windows, macOS) keep that behavior inside `PhysicalFs`; `FoldedPath` provides

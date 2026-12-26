@@ -24,18 +24,18 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_DIR_NOT_EMPTY, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE,
+    ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    self, CREATE_NEW, CREATEFILE2_EXTENDED_PARAMETERS, FILE_FLAG_DELETE_ON_CLOSE, FIND_FIRST_EX_CASE_SENSITIVE,
-    FindExInfoBasic, FindExInfoStandard, FindExSearchLimitToDirectories, FindExSearchNameMatch, MOVEFILE_COPY_ALLOWED,
-    MOVEFILE_REPLACE_EXISTING, WIN32_FIND_DATAA, WIN32_FIND_DATAW,
+    self, CREATE_NEW, CREATEFILE2_EXTENDED_PARAMETERS, FILE_FLAG_DELETE_ON_CLOSE, FILE_RENAME_INFO,
+    FIND_FIRST_EX_CASE_SENSITIVE, FindExInfoBasic, FindExInfoStandard, FindExSearchLimitToDirectories,
+    FindExSearchNameMatch, MOVEFILE_COPY_ALLOWED, MOVEFILE_REPLACE_EXISTING, WIN32_FIND_DATAA, WIN32_FIND_DATAW,
 };
 use windows_sys::core::{BOOL, PCSTR, PCWSTR};
 
@@ -66,22 +66,26 @@ struct Search {
     next: usize,
 }
 
-static SEARCHES: OnceLock<Mutex<HashMap<usize, Search>>> = OnceLock::new();
+/// Keyed by the address of the boxed search, which is what the app holds as its
+/// `HANDLE`: it stays taken, so unique, until `FindClose` drops the box.
+type Searches = HashMap<usize, Box<Search>>;
 
-fn searches() -> &'static Mutex<HashMap<usize, Search>> {
+static SEARCHES: OnceLock<Mutex<Searches>> = OnceLock::new();
+
+fn searches() -> &'static Mutex<Searches> {
     SEARCHES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn search_map() -> std::sync::MutexGuard<'static, HashMap<usize, Search>> {
+fn search_map() -> std::sync::MutexGuard<'static, Searches> {
     searches().lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// Stashes a synthesized listing and returns the fake `HANDLE` for it.
 fn register_search(entries: Vec<WIN32_FIND_DATAW>) -> HANDLE {
     let mut map = search_map();
-    let mut search = Box::new(Search { entries, next: 1 });
-    let key = std::ptr::from_mut(&mut *search) as usize;
-    map.insert(key, *search);
+    let search = Box::new(Search { entries, next: 1 });
+    let key = std::ptr::from_ref(&*search) as usize;
+    map.insert(key, search);
     key as HANDLE
 }
 
@@ -156,6 +160,8 @@ detour! { fn det_delete_file_w(name: PCWSTR) -> BOOL
 => slot T_DELETE_FILE_W, fail 0, impl imp_delete_file_w }
 detour! { fn det_delete_file_a(name: PCSTR) -> BOOL
 => slot T_DELETE_FILE_A, fail 0, impl imp_delete_file_a }
+detour! { fn det_set_file_information_by_handle(h: HANDLE, class: i32, info: *const c_void, size: u32) -> BOOL
+=> slot T_SET_FILE_INFORMATION_BY_HANDLE, fail 0, impl imp_set_file_information_by_handle }
 detour! { fn det_create_directory_w(name: PCWSTR, sa: *const SECURITY_ATTRIBUTES) -> BOOL
 => slot T_CREATE_DIRECTORY_W, fail 0, impl imp_create_directory_w }
 detour! { fn det_create_directory_a(name: PCSTR, sa: *const SECURITY_ATTRIBUTES) -> BOOL
@@ -257,18 +263,22 @@ enum OpenAction {
 fn decide_open(routes: &Routes, rel: &str, access: u32, disp: u32, flags: u32) -> OpenAction {
     let wants = util::wants_write(access, disp);
     let del_close = flags & FILE_FLAG_DELETE_ON_CLOSE != 0;
+    // A handle that may delete or rename must never be open on a layer.
+    let deletes = util::wants_delete(access) || del_close;
     match routes.resolve_read(rel) {
         Some(winner) if winner.is_dir() => {
             if disp == CREATE_NEW {
                 OpenAction::Fail(ERROR_FILE_EXISTS)
-            } else if wants || util::truncates(disp) {
+            } else if wants || util::truncates(disp) || (deletes && routes.lower_provides(rel)) {
+                // A merged folder has no single real folder to delete or move
+                // through a handle; `RemoveDirectory` and `MoveFile` work.
                 OpenAction::Fail(ERROR_ACCESS_DENIED)
             } else {
                 OpenAction::Real(winner)
             }
         }
         Some(winner) => {
-            if !(wants || del_close) {
+            if !(wants || deletes) {
                 return OpenAction::Real(winner); // pure read of the winner
             }
             let target = routes.overwrite_path(rel);
@@ -301,20 +311,40 @@ fn decide_open(routes: &Routes, rel: &str, access: u32, disp: u32, flags: u32) -
     }
 }
 
-/// Copies a directory tree for virtual move operations.
-fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let to = dst.join(entry.file_name());
-        let ft = entry.file_type()?;
-        if ft.is_dir() {
-            copy_dir_recursive(&entry.path(), &to)?;
-        } else if ft.is_file() {
-            std::fs::copy(entry.path(), to)?;
+/// Copies what the view shows at `rel` (really at `real`) to `to`, which must
+/// not exist: for a folder, the merge of every layer that has it.
+fn copy_merged(routes: &Routes, rel: &str, real: &Path, to: &Path) -> std::io::Result<()> {
+    if !real.is_dir() {
+        return std::fs::copy(real, to).map(drop);
+    }
+    std::fs::create_dir(to)?;
+    let (entries, _) = routes.enumerate(rel);
+    for entry in entries {
+        let child = format!("{rel}\\{}", entry.name);
+        if let Some(real) = routes.resolve_read(&child) {
+            copy_merged(routes, &child, &real, &to.join(&entry.name))?;
         }
     }
     Ok(())
+}
+
+/// Calls the real `MoveFileExW` on concrete host paths.
+fn real_move(from: &Path, to: &Path, flags: u32) -> Result<(), u32> {
+    let (from, to) = (sys::wide_path(from), sys::wide_path(to));
+    // SAFETY: both buffers are NUL-terminated.
+    if unsafe { FileSystem::MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } != 0 {
+        Ok(())
+    } else {
+        // SAFETY: no preconditions.
+        Err(unsafe { GetLastError() })
+    }
+}
+
+/// A name next to `path` to build its new contents under.
+fn staging_path(path: &Path) -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!(".openvfs-moving-{}-{n}", std::process::id()))
 }
 
 /// Deletes `rel` from the merged view (whiteout or physical removal of the
@@ -1012,116 +1042,300 @@ fn imp_move_file_ex_a(src: PCSTR, dst: PCSTR, flags: u32) -> BOOL {
     vfs_move(routes, &src_s, &dst_s, flags)
 }
 
-/// MoveFile semantics across the virtual boundary.
+/// MoveFile semantics across the virtual boundary. Everything is checked
+/// first, and the old name is only removed or hidden once the data is under the
+/// new one, so a move that fails leaves both names as they were.
 fn vfs_move(routes: &Routes, src: &str, dst: &str, flags: u32) -> BOOL {
     let src_rel = routes.rel_under_root(src);
     let dst_rel = routes.rel_under_root(dst);
-    let replace = flags & MOVEFILE_REPLACE_EXISTING != 0;
-    match (src_rel, dst_rel) {
-        (None, None) => {
-            let (s, d) = (sys::wide_str(src), sys::wide_str(dst));
-            unsafe { FileSystem::MoveFileExW(s.as_ptr(), d.as_ptr(), flags) }
-        }
-        (None, Some(dr)) => {
-            // A real file moved into the virtual root lands in the overwrite
-            // layer — the merged view then shows it.
-            if routes.exists(&dr) && !replace {
-                sys::fail(ERROR_ALREADY_EXISTS);
-                return 0;
-            }
-            if routes.exists(&dr) && delete_virtual(routes, &dr).is_err() {
-                sys::fail(ERROR_ACCESS_DENIED);
-                return 0;
-            }
-            if routes.ensure_overwrite_parents(&dr).is_err() {
-                sys::fail(ERROR_PATH_NOT_FOUND);
-                return 0;
-            }
-            routes.clear_deleted(&dr);
-            let (s, d) = (sys::wide_str(src), sys::wide_path(&routes.overwrite_path(&dr)));
-            unsafe { FileSystem::MoveFileExW(s.as_ptr(), d.as_ptr(), flags) }
-        }
-        (Some(sr), None) => {
-            // The file leaves the VFS: copy real content out, hide the source.
-            let Some(winner) = routes.resolve_read(&sr) else {
-                sys::fail_not_found();
-                return 0;
-            };
-            let dst_path = PathBuf::from(dst);
-            if dst_path.exists() && !replace {
-                sys::fail(ERROR_ALREADY_EXISTS);
-                return 0;
-            }
-            let res = if winner.is_dir() {
-                copy_dir_recursive(&winner, &dst_path)
-            } else {
-                std::fs::copy(&winner, &dst_path).map(|_| ())
-            };
-            if res.is_err() || routes.mark_deleted(&sr).is_err() {
-                sys::fail(ERROR_ACCESS_DENIED);
-                return 0;
-            }
-            1
-        }
-        (Some(sr), Some(dr)) => {
-            if sr == dr {
-                return 1;
-            }
-            let Some(winner) = routes.resolve_read(&sr) else {
-                sys::fail_not_found();
-                return 0;
-            };
-            if winner.is_dir() && (dr == format!("{sr}\\") || dr.starts_with(&format!("{sr}\\"))) {
-                sys::fail(ERROR_ACCESS_DENIED);
-                return 0;
-            }
-            if routes.exists(&dr) {
-                if !replace {
-                    sys::fail(ERROR_ALREADY_EXISTS);
-                    return 0;
-                }
-                if delete_virtual(routes, &dr).is_err() {
-                    sys::fail(ERROR_ACCESS_DENIED);
-                    return 0;
-                }
-            }
-            if let Some(parent) = util::parent_rel(&dr)
-                && !routes.exists(&parent)
-            {
-                sys::fail(ERROR_PATH_NOT_FOUND);
-                return 0;
-            }
-            if routes.ensure_overwrite_parents(&dr).is_err() {
-                sys::fail(ERROR_PATH_NOT_FOUND);
-                return 0;
-            }
-            routes.clear_deleted(&dr);
-            let target = routes.overwrite_path(&dr);
-            if routes.is_in_overwrite(&winner) {
-                if std::fs::rename(&winner, &target).is_err() {
-                    sys::fail(ERROR_ACCESS_DENIED);
-                    return 0;
-                }
-            } else {
-                let res = if winner.is_dir() {
-                    copy_dir_recursive(&winner, &target)
-                } else {
-                    std::fs::copy(&winner, &target).map(|_| ())
-                };
-                if res.is_err() {
-                    sys::fail(ERROR_ACCESS_DENIED);
-                    return 0;
-                }
-                // Invalidate any read-only bit on the captured copy.
-                clear_readonly(&target);
-                if routes.mark_deleted(&sr).is_err() {
-                    sys::fail(ERROR_ACCESS_DENIED);
-                    return 0;
-                }
-            }
-            1
+    if src_rel.is_none() && dst_rel.is_none() {
+        let (s, d) = (sys::wide_str(src), sys::wide_str(dst));
+        // SAFETY: both buffers are NUL-terminated.
+        return unsafe { FileSystem::MoveFileExW(s.as_ptr(), d.as_ptr(), flags) };
+    }
+    match try_move(routes, (src, src_rel), (dst, dst_rel), flags) {
+        Ok(()) => 1,
+        Err(code) => {
+            sys::fail(code);
+            0
         }
     }
+}
+
+/// A move where at least one end is under the virtual root (`Some` relative path).
+fn try_move(
+    routes: &Routes,
+    (src, src_rel): (&str, Option<String>),
+    (dst, dst_rel): (&str, Option<String>),
+    flags: u32,
+) -> Result<(), u32> {
+    let source = match &src_rel {
+        Some(rel) => routes.resolve_read(rel).ok_or(ERROR_FILE_NOT_FOUND)?,
+        None => Some(PathBuf::from(src)).filter(|p| p.exists()).ok_or(ERROR_FILE_NOT_FOUND)?,
+    };
+    if let (Some(sr), Some(dr)) = (&src_rel, &dst_rel) {
+        if sr == dr {
+            return Ok(());
+        }
+        let (from, to) = (crate::routes::fold(sr), crate::routes::fold(dr));
+        if from == to {
+            return recase(routes, dr, &source);
+        }
+        if source.is_dir() && to.starts_with(&format!("{from}\\")) {
+            return Err(ERROR_ACCESS_DENIED);
+        }
+    }
+
+    let existing = match &dst_rel {
+        Some(dr) => {
+            if let Some(parent) = util::parent_rel(dr)
+                && !routes.is_dir(&parent)
+            {
+                return Err(ERROR_PATH_NOT_FOUND);
+            }
+            routes.resolve_read(dr)
+        }
+        None => Some(PathBuf::from(dst)).filter(|p| p.exists()),
+    };
+    if let Some(existing) = existing {
+        if flags & MOVEFILE_REPLACE_EXISTING == 0 {
+            return Err(ERROR_ALREADY_EXISTS);
+        }
+        if existing.is_dir() || source.is_dir() {
+            return Err(ERROR_ACCESS_DENIED);
+        }
+    }
+
+    let target = match &dst_rel {
+        Some(dr) => {
+            routes.ensure_overwrite_parents(dr).map_err(|e| io_code(&e))?;
+            routes.overwrite_path(dr)
+        }
+        None => PathBuf::from(dst),
+    };
+
+    match &src_rel {
+        // A real file or folder coming in: the move itself is all there is.
+        None => real_move(&source, &target, flags)?,
+        // The overwrite's own entry can be renamed, unless it is a folder that
+        // shows only part of its content, or leaves the view (maybe the volume).
+        Some(sr)
+            if dst_rel.is_some()
+                && routes.is_in_overwrite(&source)
+                && !(source.is_dir() && routes.lower_provides(sr)) =>
+        {
+            real_move(&source, &target, flags)?;
+            if routes.lower_provides(sr) {
+                routes.mark_deleted(sr).map_err(|e| io_code(&e))?;
+            }
+        }
+        // Otherwise build the new entry beside its destination, put it in
+        // place in one step, and only then take the old one away.
+        Some(sr) => {
+            let staging = staging_path(&target);
+            let placed = copy_merged(routes, sr, &source, &staging).map_err(|e| io_code(&e)).and_then(|()| {
+                if dst_rel.is_some() && !source.is_dir() {
+                    clear_readonly(&staging);
+                }
+                real_move(&staging, &target, flags & MOVEFILE_REPLACE_EXISTING)
+            });
+            if let Err(code) = placed {
+                if staging.is_dir() {
+                    let _ = std::fs::remove_dir_all(&staging);
+                } else {
+                    let _ = std::fs::remove_file(&staging);
+                }
+                return Err(code);
+            }
+            delete_virtual(routes, sr).map_err(|e| io_code(&e))?;
+        }
+    }
+    if let Some(dr) = &dst_rel {
+        routes.clear_deleted(dr);
+    }
+    Ok(())
+}
+
+/// A rename that only changes case: the entry stays, and the overwrite layer's
+/// spelling is the one listings show.
+fn recase(routes: &Routes, dr: &str, source: &Path) -> Result<(), u32> {
+    routes.ensure_overwrite_parents(dr).map_err(|e| io_code(&e))?;
+    let target = routes.overwrite_path(dr);
+    if routes.is_in_overwrite(source) {
+        real_move(source, &target, 0)?;
+    } else if source.is_dir() {
+        std::fs::create_dir_all(&target).map_err(|e| io_code(&e))?;
+    } else {
+        std::fs::copy(source, &target).map_err(|e| io_code(&e))?;
+        clear_readonly(&target);
+    }
+    routes.clear_deleted(dr);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Delete and rename through a handle
+// ---------------------------------------------------------------------------
+
+/// The host path of what `h` is open on.
+fn final_path(h: HANDLE) -> Option<String> {
+    let mut buf = vec![0u16; 512];
+    loop {
+        // SAFETY: `buf` has the capacity passed along.
+        let n = unsafe { FileSystem::GetFinalPathNameByHandleW(h, buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+        if n == 0 {
+            return None;
+        }
+        if n < buf.len() {
+            return Some(String::from_utf16_lossy(&buf[..n]));
+        }
+        buf.resize(n + 1, 0);
+    }
+}
+
+/// The relative path of what `h` is open on, if that is in the overwrite layer.
+/// (Opens that may delete or rename are captured there.)
+fn overwrite_rel_of(routes: &Routes, h: HANDLE) -> Option<String> {
+    routes.rel_in_overwrite(&final_path(h)?).filter(|rel| !rel.is_empty())
+}
+
+fn imp_set_file_information_by_handle(h: HANDLE, class: i32, info: *const c_void, size: u32) -> BOOL {
+    // SAFETY: the caller's arguments, forwarded verbatim.
+    let fallback = || unsafe { FileSystem::SetFileInformationByHandle(h, class, info, size) };
+    let Some(routes) = routes() else { return fallback() };
+    if info.is_null() {
+        return fallback();
+    }
+    match class {
+        FileSystem::FileDispositionInfo if size >= 1 => {
+            // SAFETY: a FILE_DISPOSITION_INFO is one BOOLEAN, and `size` covers it.
+            let delete = unsafe { *info.cast::<u8>() } != 0;
+            set_disposition(routes, h, delete, fallback)
+        }
+        FileSystem::FileDispositionInfoEx if size >= 4 => {
+            // SAFETY: a FILE_DISPOSITION_INFO_EX is one DWORD of flags.
+            let delete = unsafe { info.cast::<u32>().read_unaligned() } & 1 != 0;
+            set_disposition(routes, h, delete, fallback)
+        }
+        FileSystem::FileRenameInfo | FileSystem::FileRenameInfoEx
+            if size as usize >= std::mem::size_of::<FILE_RENAME_INFO>() =>
+        {
+            // SAFETY: `size` covers the fixed part of the structure.
+            unsafe { rename_by_handle(routes, h, class, info.cast::<FILE_RENAME_INFO>(), size, fallback) }
+        }
+        _ => fallback(),
+    }
+}
+
+/// Deletes (or undeletes) through a handle. The real call acts on the overwrite
+/// copy; a whiteout hides what the layers would still show.
+fn set_disposition(routes: &Routes, h: HANDLE, delete: bool, real: impl Fn() -> BOOL) -> BOOL {
+    let rel = overwrite_rel_of(routes, h);
+    let ok = real();
+    if ok != 0
+        && let Some(rel) = rel
+        && routes.lower_provides(&rel)
+    {
+        if delete {
+            let _ = routes.mark_deleted(&rel);
+        } else {
+            routes.clear_deleted(&rel);
+        }
+    }
+    ok
+}
+
+/// Renames through a handle: a destination under the virtual root is redirected
+/// into the overwrite layer, and the old name is hidden once that worked.
+///
+/// # Safety
+/// `info` must point to `size` readable bytes holding a `FILE_RENAME_INFO`.
+unsafe fn rename_by_handle(
+    routes: &Routes,
+    h: HANDLE,
+    class: i32,
+    info: *const FILE_RENAME_INFO,
+    size: u32,
+    real: impl Fn() -> BOOL,
+) -> BOOL {
+    let fail = |code| {
+        sys::fail(code);
+        0
+    };
+    let name_at = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    // SAFETY: the fixed fields are within `size` (caller contract).
+    let (root_dir, bytes) = unsafe { ((*info).RootDirectory, (*info).FileNameLength as usize) };
+    if name_at + bytes > size as usize {
+        return real(); // malformed: let the OS reject it
+    }
+    // SAFETY: `bytes` of name at `name_at` were just checked to be in bounds.
+    let name = unsafe { std::slice::from_raw_parts(info.cast::<u8>().add(name_at).cast::<u16>(), bytes / 2) };
+    let name = String::from_utf16_lossy(name);
+    let name = name.trim_end_matches('\0');
+    let name = name.strip_prefix("\\??\\").unwrap_or(name);
+    let source = overwrite_rel_of(routes, h);
+    let absolute = name.starts_with("\\\\") || name.get(1..3) == Some(":\\");
+    if !root_dir.is_null() || !absolute {
+        // Where this would land cannot be told; keep captured files put.
+        return if source.is_some() { fail(ERROR_ACCESS_DENIED) } else { real() };
+    }
+    let hide_source = |to: Option<&str>| {
+        if let Some(from) = &source
+            && to.is_none_or(|to| crate::routes::fold(from) != crate::routes::fold(to))
+            && routes.lower_provides(from)
+        {
+            let _ = routes.mark_deleted(from);
+        }
+    };
+    let Some(dr) = routes.rel_under_root(name) else {
+        let ok = real();
+        if ok != 0 {
+            hide_source(None);
+        }
+        return ok;
+    };
+
+    // SAFETY: the first DWORD is `Flags` (Ex) or `ReplaceIfExists`, its low byte.
+    let first = unsafe { info.cast::<u32>().read_unaligned() };
+    let replace = if class == FileSystem::FileRenameInfo { first & 0xFF != 0 } else { first & 1 != 0 };
+    let same = source.as_ref().is_some_and(|from| crate::routes::fold(from) == crate::routes::fold(&dr));
+    if let Some(parent) = util::parent_rel(&dr)
+        && !routes.is_dir(&parent)
+    {
+        return fail(ERROR_PATH_NOT_FOUND);
+    }
+    if !same && let Some(existing) = routes.resolve_read(&dr) {
+        if !replace {
+            return fail(ERROR_ALREADY_EXISTS);
+        }
+        if existing.is_dir() {
+            return fail(ERROR_ACCESS_DENIED);
+        }
+    }
+    if routes.ensure_overwrite_parents(&dr).is_err() {
+        return fail(ERROR_PATH_NOT_FOUND);
+    }
+    let Some(target) = crate::routes::normalize(&routes.overwrite_path(&dr).to_string_lossy()) else {
+        return fail(ERROR_ACCESS_DENIED);
+    };
+    let target: Vec<u16> = target.encode_utf16().collect();
+    let len = name_at + (target.len() + 1) * 2;
+    let len = len.max(std::mem::size_of::<FILE_RENAME_INFO>());
+    let mut buf = vec![0u64; len.div_ceil(8)]; // aligned for the HANDLE field
+    let moved = buf.as_mut_ptr().cast::<u8>();
+    // SAFETY: `buf` holds `len` zeroed bytes: the header, the name and its NUL.
+    let ok = unsafe {
+        moved.cast::<u32>().write(first);
+        let out = moved.cast::<FILE_RENAME_INFO>();
+        (*out).FileNameLength = (target.len() * 2) as u32;
+        std::ptr::copy_nonoverlapping(target.as_ptr(), moved.add(name_at).cast::<u16>(), target.len());
+        FileSystem::SetFileInformationByHandle(h, class, moved.cast::<c_void>(), len as u32)
+    };
+    if ok != 0 {
+        routes.clear_deleted(&dr);
+        hide_source(Some(&dr));
+    }
+    ok
 }
 
 fn imp_remove_directory_w(name: PCWSTR) -> BOOL {
@@ -1166,6 +1380,113 @@ fn vfs_remove_dir(routes: &Routes, rel: &str) -> BOOL {
 }
 
 // ---------------------------------------------------------------------------
+// Handle-relative NT opens
+//
+// `std::fs::remove_dir_all` (among others) lists a folder and then deletes its
+// content with `NtCreateFile` relative to the folder's handle. That goes under
+// every Win32 hook, and the handle of a mod folder is the mod folder itself.
+// ---------------------------------------------------------------------------
+
+/// The start of an `OBJECT_ATTRIBUTES`: all that is read here.
+#[repr(C)]
+struct ObjectAttributes {
+    length: u32,
+    root_directory: HANDLE,
+}
+
+type NtCreateFileFn = unsafe extern "system" fn(
+    *mut HANDLE,
+    u32,
+    *const ObjectAttributes,
+    *mut c_void,
+    *const i64,
+    u32,
+    u32,
+    u32,
+    u32,
+    *const c_void,
+    u32,
+) -> i32;
+type NtOpenFileFn = unsafe extern "system" fn(*mut HANDLE, u32, *const ObjectAttributes, *mut c_void, u32, u32) -> i32;
+
+static T_NT_CREATE_FILE: AtomicUsize = AtomicUsize::new(0);
+static T_NT_OPEN_FILE: AtomicUsize = AtomicUsize::new(0);
+
+const STATUS_ACCESS_DENIED: i32 = 0xC000_0022_u32 as i32;
+
+/// `true` if a handle-relative open asks to delete something the view must not.
+///
+/// # Safety
+/// `attributes` must be null or point to an `OBJECT_ATTRIBUTES`.
+unsafe fn deletes_in_a_layer(access: u32, attributes: *const ObjectAttributes) -> bool {
+    // The cheap tests come first: every file open in the process gets here.
+    if !util::wants_delete(access) || attributes.is_null() {
+        return false;
+    }
+    // SAFETY: not null, so a valid structure (caller contract).
+    let folder = unsafe { (*attributes).root_directory };
+    if folder.is_null() {
+        return false;
+    }
+    let Some(_guard) = guard::enter() else { return false };
+    let protected = || routes().is_some_and(|r| final_path(folder).is_some_and(|p| r.is_protected(&p)));
+    std::panic::catch_unwind(protected).unwrap_or(true)
+}
+
+unsafe extern "system" fn det_nt_create_file(
+    handle: *mut HANDLE,
+    access: u32,
+    attributes: *const ObjectAttributes,
+    status: *mut c_void,
+    allocation: *const i64,
+    file_attributes: u32,
+    share: u32,
+    disposition: u32,
+    options: u32,
+    ea: *const c_void,
+    ea_len: u32,
+) -> i32 {
+    let original = engine::trampoline::<NtCreateFileFn>(&T_NT_CREATE_FILE);
+    // SAFETY: the caller's arguments, forwarded verbatim.
+    match original {
+        Some(original) if !unsafe { deletes_in_a_layer(access, attributes) } => unsafe {
+            original(
+                handle,
+                access,
+                attributes,
+                status,
+                allocation,
+                file_attributes,
+                share,
+                disposition,
+                options,
+                ea,
+                ea_len,
+            )
+        },
+        _ => STATUS_ACCESS_DENIED,
+    }
+}
+
+unsafe extern "system" fn det_nt_open_file(
+    handle: *mut HANDLE,
+    access: u32,
+    attributes: *const ObjectAttributes,
+    status: *mut c_void,
+    share: u32,
+    options: u32,
+) -> i32 {
+    let original = engine::trampoline::<NtOpenFileFn>(&T_NT_OPEN_FILE);
+    // SAFETY: the caller's arguments, forwarded verbatim.
+    match original {
+        Some(original) if !unsafe { deletes_in_a_layer(access, attributes) } => unsafe {
+            original(handle, access, attributes, status, share, options)
+        },
+        _ => STATUS_ACCESS_DENIED,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Install / uninstall
 // ---------------------------------------------------------------------------
 
@@ -1189,6 +1510,13 @@ fn hook_table() -> Vec<HookSpec> {
         ("GetFileAttributesExA", det_get_file_attributes_ex_a as *const () as usize, &T_GET_FILE_ATTRIBUTES_EX_A),
         ("DeleteFileW", det_delete_file_w as *const () as usize, &T_DELETE_FILE_W),
         ("DeleteFileA", det_delete_file_a as *const () as usize, &T_DELETE_FILE_A),
+        (
+            "SetFileInformationByHandle",
+            det_set_file_information_by_handle as *const () as usize,
+            &T_SET_FILE_INFORMATION_BY_HANDLE,
+        ),
+        ("NtCreateFile", det_nt_create_file as *const () as usize, &T_NT_CREATE_FILE),
+        ("NtOpenFile", det_nt_open_file as *const () as usize, &T_NT_OPEN_FILE),
         ("CreateDirectoryW", det_create_directory_w as *const () as usize, &T_CREATE_DIRECTORY_W),
         ("CreateDirectoryA", det_create_directory_a as *const () as usize, &T_CREATE_DIRECTORY_A),
         ("SetFileAttributesW", det_set_file_attributes_w as *const () as usize, &T_SET_FILE_ATTRIBUTES_W),
@@ -1204,14 +1532,14 @@ fn hook_table() -> Vec<HookSpec> {
     ]
 }
 
-/// Installs every hook on `kernel32.dll`/`kernelbase.dll` (deduped by
-/// resolved address — kernel32 forwards most of these to KernelBase).
+/// Installs every hook on `kernel32.dll`/`kernelbase.dll`/`ntdll.dll` (deduped
+/// by resolved address — kernel32 forwards most of these to KernelBase).
 ///
 /// # Safety
 /// Must be called once, before application threads run (our injector calls
 /// `openvfs_hook_install` on a remote thread while the app is suspended).
 pub unsafe fn install_all() -> Result<(), String> {
-    let modules = ["kernel32.dll", "kernelbase.dll"];
+    let modules = ["kernel32.dll", "kernelbase.dll", "ntdll.dll"];
     let mut hooked_addrs = std::collections::HashSet::new();
     let mut installed = Vec::new();
     let mut failures = Vec::new();

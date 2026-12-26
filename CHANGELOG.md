@@ -15,6 +15,32 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the pr
 - `CaseFoldFs` (`open-vfs`): wraps any backend so every path component resolves ignoring case, as on Windows;
   listings are cached and dropped by every change made through the wrapper. Runs the conformance and differential
   suites over memory, a host folder, and an overlay of case-folded layers.
+- `open-vfs`: `VfsError::HiddenEntries`, and the defaulted `FileSystem` methods `replace_file`,
+  `has_hidden_entries` and `host_location`.
+
+### Changed
+- `OverlayFs::commit` writes each file beside its target and renames it into place, and removes what has to go
+  last. A commit that fails leaves every file it had not yet replaced, and can be run again.
+- Copies replace their destination instead of truncating it, so a failed copy leaves the old content. The
+  destination is a new file: other hard links to the old one keep the old content. `PhysicalFs` keeps its mode
+  and, where permitted, its owner; extended attributes and ACLs are not carried over.
+- `openvfs-hook`: opening a file of a layer or of the base folder with delete access now copies it into the
+  overwrite layer (including `MAXIMUM_ALLOWED` and `GENERIC_ALL`), and doing so for a folder those provide is
+  denied. Handle-relative deletes there, such as `std::fs::remove_dir_all` on a mod folder, fail with access
+  denied.
+
+### Fixed
+- Moving or removing a folder no longer loses entries the view does not show (symlinks, special files,
+  unsupported names): it is refused (`open-vfs`).
+- Copying or renaming a file onto itself through a hard link or a second mount of the same folder no longer
+  empties or deletes it (`open-vfs`).
+- A case-insensitive `OverlayFs` now ignores case in listings, `changes` and `commit` too, including renames
+  that only change case (`open-vfs`).
+- `openvfs-fuse`: `O_APPEND` writes go to the end of the file wherever the cursor is, and a file opened for
+  reading before a copy-up sees the writes that follow.
+- `openvfs-hook`: deleting or renaming through a handle no longer changes the file in a layer or the base
+  folder; a replacing move that fails keeps its destination; moving a folder takes every layer's content; nested
+  folder searches get separate handles; the hooks leave the caller's last-error code alone.
 
 ## [0.1.2] — 2026-10-23
 

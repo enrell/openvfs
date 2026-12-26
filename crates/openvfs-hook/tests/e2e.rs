@@ -57,6 +57,19 @@ fn make_fixture(tag: &str) -> Fixture {
     write(&mod_lo.join("mod2_only.txt"), "mod-lo-file");
     write(&mod_lo.join("to_delete.txt"), "del-me-lo");
 
+    // For the data-safety scenarios.
+    write(&base.join("walk").join("a").join("base.txt"), "w");
+    write(&mod_hi.join("walk").join("a").join("hi.txt"), "w");
+    write(&mod_lo.join("walk").join("b").join("lo.txt"), "w");
+    write(&base.join("Case.txt"), "case");
+    write(&base.join("tree").join("base.txt"), "base");
+    write(&mod_hi.join("tree").join("hi.txt"), "hi");
+    write(&mod_lo.join("tree").join("sub").join("lo.txt"), "lo");
+    write(&base.join("mm.txt"), "mm");
+    write(&mod_hi.join("handle_del.txt"), "del");
+    write(&mod_hi.join("handle_ren.txt"), "ren");
+    write(&mod_hi.join("modtree").join("x.txt"), "x");
+
     Fixture { dir, root: base, overwrite, mod_hi, mod_lo }
 }
 
@@ -240,4 +253,41 @@ fn injected_process_sees_merged_view() {
     assert!(fx.overwrite.join("newdir").join("inner.txt").exists());
     assert_eq!(std::fs::read_to_string(fx.overwrite.join("renamed_dst.txt")).unwrap(), "rename-me");
     assert!(fx.overwrite.join("rename_src.txt.ovh-deleted").exists(), "rename should whiteout src");
+
+    for (key, expected) in [
+        ("walk", "a,a/base.txt,a/hi.txt,b,b/lo.txt"),
+        ("open_searches", "64"),
+        ("save_write", "ok"),
+        ("replace_fail", "err:2"),
+        ("save_after", "save"),
+        ("recase", "ok"),
+        ("recase_read", "case"),
+        ("movedir", "ok"),
+        ("moved_list", "base.txt,hi.txt,sub"),
+        ("moved_deep", "lo"),
+        ("tree_left", "false"),
+        ("move_modified", "ok"),
+        ("mm_left", "false"),
+        ("mm_read", "changed"),
+        ("handle_delete", "ok"),
+        ("handle_deleted_left", "false"),
+        ("handle_rename", "ok"),
+        ("handle_renamed_read", "ren"),
+        ("handle_old_left", "false"),
+        ("remove_all", "err:5"),
+    ] {
+        assert_eq!(lines[key], expected, "{key}");
+    }
+    for file in [
+        fx.mod_hi.join("handle_del.txt"),
+        fx.mod_hi.join("handle_ren.txt"),
+        fx.mod_hi.join("modtree").join("x.txt"),
+        fx.mod_hi.join("tree").join("hi.txt"),
+        fx.mod_lo.join("tree").join("sub").join("lo.txt"),
+        fx.root.join("tree").join("base.txt"),
+        fx.root.join("Case.txt"),
+        fx.root.join("mm.txt"),
+    ] {
+        assert!(file.exists(), "layer and base files stay: {}", file.display());
+    }
 }
