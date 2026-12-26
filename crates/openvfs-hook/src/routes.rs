@@ -41,13 +41,17 @@ pub struct Layer {
 pub struct Routes {
     /// The physical base directory behind the virtual root (lowest priority).
     root: PathBuf,
-    /// Folded components of `root`, used for prefix matching
-    /// (`["c:", "game", "data"]`).
-    root_comps: Vec<String>,
+    /// Folded components of every spelling of the root, used for prefix
+    /// matching (`["c:", "game", "data"]`): as configured, and resolved. They
+    /// differ when the configured path has 8.3 short names or goes through a
+    /// junction, and a program may use either.
+    root_spellings: Vec<Vec<String>>,
     /// Directory that receives captured writes (highest priority).
     overwrite: PathBuf,
     /// Mod layers, `layers[0]` highest priority.
     layers: Vec<Layer>,
+    /// The layer directories as configured, to recognise them by either name.
+    configured_layers: Vec<PathBuf>,
 }
 
 /// Lowercases a path string with Unicode-aware case folding.
@@ -181,7 +185,7 @@ impl Routes {
     /// disabled layers are dropped silently (a layer dir that appears later
     /// simply resolves nothing).
     pub fn new(cfg: &Config) -> Result<Self, String> {
-        let root_raw = cfg.virtual_root.to_str().ok_or_else(|| "virtual_root is not valid UTF-16".to_string())?;
+        let configured = cfg.virtual_root.to_str().ok_or_else(|| "virtual_root is not valid UTF-16".to_string())?;
         let root = std::fs::canonicalize(&cfg.virtual_root)
             .map_err(|e| format!("virtual_root {}: {e}", cfg.virtual_root.display()))?;
         if !root.is_dir() {
@@ -193,22 +197,24 @@ impl Routes {
         if !overwrite.is_dir() {
             return Err(format!("overwrite {} is not a directory", cfg.overwrite.display()));
         }
+        let mut root_spellings = Vec::new();
+        for spelling in [normalize(configured), Some(root_norm)].into_iter().flatten() {
+            let comps: Vec<String> = components_of(&spelling).map(fold).collect();
+            if !root_spellings.contains(&comps) {
+                root_spellings.push(comps);
+            }
+        }
         let mut layers = Vec::new();
+        let mut configured_layers = Vec::new();
         for l in &cfg.layers {
             if !l.enabled {
                 continue;
             }
             let dir = std::fs::canonicalize(&l.dir).unwrap_or_else(|_| l.dir.clone());
             layers.push(Layer { name: l.name.clone(), dir });
+            configured_layers.push(l.dir.clone());
         }
-        let routes = Self {
-            root,
-            root_comps: fold(&root_norm).split('\\').filter(|c| !c.is_empty()).map(str::to_owned).collect(),
-            overwrite,
-            layers,
-        };
-        let _ = root_raw;
-        Ok(routes)
+        Ok(Self { root, root_spellings, overwrite, layers, configured_layers })
     }
 
     /// The normalized virtual root (with trailing `\`).
@@ -224,15 +230,10 @@ impl Routes {
         let norm = normalize(raw)?;
         let comps: Vec<&str> = norm.split('\\').filter(|c| !c.is_empty()).collect();
         // The drive component "C:" / UNC head is component 0.
-        if comps.len() < self.root_comps.len() {
-            return None;
-        }
-        for (have, want) in comps.iter().zip(&self.root_comps) {
-            if fold(have) != *want {
-                return None;
-            }
-        }
-        Some(comps[self.root_comps.len()..].join("\\"))
+        let root = self.root_spellings.iter().find(|root| {
+            comps.len() >= root.len() && comps.iter().zip(*root).all(|(have, want)| fold(have) == *want)
+        })?;
+        Some(comps[root.len()..].join("\\"))
     }
 
     /// Like [`Routes::rel_under_root`], for a path inside the overwrite
@@ -245,7 +246,13 @@ impl Routes {
     /// which the view never changes.
     pub fn is_protected(&self, raw: &str) -> bool {
         self.rel_in_overwrite(raw).is_none()
-            && (self.rel_under_root(raw).is_some() || self.layers.iter().any(|l| rel_below(&l.dir, raw).is_some()))
+            && (self.rel_under_root(raw).is_some()
+                || self
+                    .layers
+                    .iter()
+                    .map(|l| &l.dir)
+                    .chain(&self.configured_layers)
+                    .any(|d| rel_below(d, raw).is_some()))
     }
 
     /// The physical overwrite path for a folded relative path.
@@ -457,5 +464,34 @@ fn scan_dir(
         }
         let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
         merged.insert(fold(&name), (name, entry.path(), is_dir, from_overwrite));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config;
+
+    #[test]
+    fn a_root_reached_through_a_junction_is_known_by_both_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let (real, link) = (dir.path().join("real"), dir.path().join("link"));
+        std::fs::create_dir_all(real.join("game")).unwrap();
+        std::fs::create_dir(real.join("mod")).unwrap();
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&real).output();
+        assert!(made.is_ok_and(|o| o.status.success()), "mklink /J failed");
+
+        let routes = Routes::new(&Config {
+            virtual_root: link.join("game"),
+            overwrite: real.clone(),
+            layers: vec![config::Layer { name: "m".into(), dir: link.join("mod"), enabled: true }],
+        })
+        .unwrap();
+
+        for game in [link.join("game"), real.join("game").canonicalize().unwrap()] {
+            let file = game.join("Data.txt");
+            assert_eq!(routes.rel_under_root(file.to_str().unwrap()).as_deref(), Some("Data.txt"), "{file:?}");
+        }
+        assert!(routes.is_protected(link.join("mod").join("x").to_str().unwrap()));
     }
 }
