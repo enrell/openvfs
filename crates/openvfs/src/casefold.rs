@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::{Arc, RwLock};
 
 use crate::error::{Result, VfsError};
-use crate::fs::{DirEntry, FileSystem, FileType, Metadata, Missing, OpenOptions, VfsFile};
+use crate::fs::{DirEntry, EntryId, FileSystem, FileType, Metadata, Missing, OpenOptions, VfsFile};
 use crate::path::VPath;
 use crate::sync;
 
@@ -99,6 +99,15 @@ impl Listing {
         };
         self.entries.get(i)
     }
+
+    /// Every entry whose lowercased name is `folded`.
+    fn spellings<'a>(&'a self, folded: &'a str) -> impl Iterator<Item = &'a str> {
+        // Without twins, the one entry the map knows is all there is.
+        let one = self.folded.get(folded).filter(|_| self.folded.len() == self.entries.len());
+        let many = if one.is_some() { &[][..] } else { &self.entries[..] };
+        let many = many.iter().filter(move |(name, _)| name.to_lowercase() == folded);
+        one.map(|i| &self.entries[*i]).into_iter().chain(many).map(|(name, _)| name.as_str())
+    }
 }
 
 /// Where a path leads.
@@ -180,6 +189,24 @@ impl<F: FileSystem> CaseFoldFs<F> {
             Walk::Ask(real) => self.inner.exists(&real).then_some(real),
             Walk::Missing(..) => None,
         }
+    }
+
+    /// `true` if the backend holds `path` more than once, in spellings that differ only in case.
+    pub(crate) fn is_ambiguous(&self, path: &VPath) -> bool {
+        let _lookup = sync::read(&self.state);
+        let mut spellings = vec![VPath::root()];
+        for part in path.components() {
+            let part = part.to_lowercase();
+            spellings = spellings
+                .iter()
+                .filter_map(|dir| match self.listing(dir) {
+                    Dir::Listed(listing) => Some((dir, listing)),
+                    _ => None,
+                })
+                .flat_map(|(dir, listing)| listing.spellings(&part).map(|name| dir.child(name)).collect::<Vec<_>>())
+                .collect();
+        }
+        spellings.len() > 1
     }
 
     /// Drops every cached listing, e.g. after changing the backend directly.
@@ -362,6 +389,16 @@ impl<F: FileSystem> FileSystem for CaseFoldFs<F> {
 
     fn host_location(&self, path: &VPath) -> Option<std::path::PathBuf> {
         self.inner.host_location(&self.lookup(path).into_path())
+    }
+
+    fn entry_id(&self, path: &VPath) -> EntryId {
+        self.inner.entry_id(&self.lookup(path).into_path())
+    }
+
+    fn refresh(&self) {
+        let _change = sync::write(&self.state);
+        self.inner.refresh();
+        sync::write(&self.dirs).clear();
     }
 
     fn is_same_entry(&self, a: &VPath, b: &VPath) -> bool {

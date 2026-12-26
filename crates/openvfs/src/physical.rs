@@ -114,6 +114,10 @@ pub struct PhysicalFsBuilder {
 
 impl PhysicalFsBuilder {
     /// Rejects every write with [`VfsError::ReadOnly`].
+    ///
+    /// A read-only instance expects the folder to stay as it is, and remembers
+    /// what it has looked up and listed. If something else writes there (another
+    /// instance, another program), call [`FileSystem::refresh`] to see it.
     pub fn read_only(mut self, on: bool) -> Self {
         self.read_only = on;
         self
@@ -151,7 +155,9 @@ impl PhysicalFs {
         Self::builder(root).build()
     }
 
-    /// Like [`PhysicalFs::new`], but every write fails with [`VfsError::ReadOnly`].
+    /// Like [`PhysicalFs::new`], but every write fails with [`VfsError::ReadOnly`],
+    /// and lookups are cached until [`FileSystem::refresh`]
+    /// (see [`PhysicalFsBuilder::read_only`]).
     pub fn read_only(root: impl AsRef<Path>) -> Result<Self> {
         Self::builder(root).read_only(true).build()
     }
@@ -498,6 +504,28 @@ fn same_entry(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
 
+/// `true` if both host paths are spellings of one name in one folder. Unlike
+/// [`same_entry`], a link and what it leads to are two.
+fn same_dir_entry(a: &Path, b: &Path) -> bool {
+    if !same_entry(a, b) {
+        return false;
+    }
+    let (Ok(x), Ok(y)) = (a.symlink_metadata(), b.symlink_metadata()) else { return false };
+    if !x.file_type().is_symlink() && !y.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        x.dev() == y.dev() && x.ino() == y.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+        name(a) == name(b) && matches!((a.parent(), b.parent()), (Some(a), Some(b)) if same_entry(a, b))
+    }
+}
+
 /// `true` if both host paths name one file or folder, by whatever route: the
 /// same entry, or (on Unix) hard links and bind mounts.
 pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
@@ -600,10 +628,14 @@ impl FileSystem for PhysicalFs {
         self.require_parent_dir(to)?;
         let dst = self.host_path(to)?;
         // A case-only rename on a case-insensitive host targets the source itself.
-        if !same_entry(&src, &dst) {
+        if !same_dir_entry(&src, &dst) {
             match self.stat(to) {
                 Ok((_, existing)) if existing.is_dir() => return Err(VfsError::AlreadyExists(to.clone())),
                 Ok(_) if src_meta.is_dir() => return Err(VfsError::NotADirectory(to.clone())),
+                // A link put in the place of the file it leads to: only the link would be left.
+                Ok(_) if src.is_symlink() && same_entry(&src, &dst) => {
+                    return Err(VfsError::InvalidInput(msg::SAME_FILE));
+                }
                 Ok(_) | Err(VfsError::NotFound(_)) => {}
                 Err(e) => return Err(e),
             }
@@ -703,6 +735,15 @@ impl FileSystem for PhysicalFs {
 
     fn host_location(&self, path: &VPath) -> Option<PathBuf> {
         self.host_path(path).ok()
+    }
+
+    fn refresh(&self) {
+        fn clear<V>(cache: &RwLock<HashMap<VPath, V>>) {
+            cache.write().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        }
+        self.meta_cache.as_deref().map(clear);
+        self.dir_cache.as_deref().map(clear);
+        self.names_cache.as_deref().map(clear);
     }
 
     fn open(&self, path: &VPath, options: &OpenOptions) -> Result<Box<dyn VfsFile>> {

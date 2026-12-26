@@ -268,6 +268,26 @@ impl<T: VfsFile + ?Sized> VfsFile for Box<T> {
     }
 }
 
+/// Which file or folder of which backend a path stands for: equal exactly when
+/// two paths, possibly on different [`FileSystem`]s, lead to the same place.
+///
+/// Returned by [`FileSystem::entry_id`]. It says nothing about whether anything
+/// exists there, and it is only meaningful while the backend it came from is
+/// alive and has not been changed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct EntryId {
+    /// The address of the backend, which is unique while it is alive.
+    backend: usize,
+    path: VPath,
+}
+
+impl EntryId {
+    /// `path` of `backend` itself, as opposed to one it wraps.
+    pub fn new<F: ?Sized>(backend: &F, path: &VPath) -> Self {
+        Self { backend: std::ptr::from_ref(backend).cast::<()>().addr(), path: path.clone() }
+    }
+}
+
 /// The contract every backend implements.
 ///
 /// Seven primitives are required; [`FileSystem::remove_dir_all`] and
@@ -377,6 +397,24 @@ pub trait FileSystem: Send + Sync {
         None
     }
 
+    /// What `path` stands for, so that one backend reached through two wrappers
+    /// or two mounts is recognised as one. Moving or copying a file onto itself
+    /// would destroy it, and a folder into itself would never end.
+    ///
+    /// The default is this very backend and `path`. A wrapper that shows another
+    /// backend's files must pass the question on, with the path it uses there.
+    fn entry_id(&self, path: &VPath) -> EntryId {
+        EntryId::new(self, path)
+    }
+
+    /// Forgets anything remembered about the contents, because they may have been
+    /// changed by other means than this instance. [`crate::OverlayFs`] calls it on
+    /// its lower layers after a commit, which often writes to one of them.
+    ///
+    /// The default does nothing. A backend that caches drops its caches, and a
+    /// wrapper passes the call on.
+    fn refresh(&self) {}
+
     /// `true` if `a` and `b` name one file or directory: another spelling on a
     /// backend that ignores case, another mount of the same thing, or a hard
     /// link. Recursive copies ask this so as not to copy a folder into itself.
@@ -432,6 +470,12 @@ impl<T: FileSystem + ?Sized> FileSystem for Arc<T> {
     }
     fn host_location(&self, path: &VPath) -> Option<std::path::PathBuf> {
         (**self).host_location(path)
+    }
+    fn entry_id(&self, path: &VPath) -> EntryId {
+        (**self).entry_id(path)
+    }
+    fn refresh(&self) {
+        (**self).refresh();
     }
     fn is_same_entry(&self, a: &VPath, b: &VPath) -> bool {
         (**self).is_same_entry(a, b)
