@@ -121,6 +121,7 @@ fn run(root: &Path, lines: &mut Vec<String>) {
         // SAFETY: `w` is a NUL-terminated UTF-16 path buffer.
         if unsafe { windows_sys::Win32::System::Environment::SetCurrentDirectoryW(w.as_ptr()) } != 0 {
             rec(lines, "relative", read_to_s(Path::new("base.txt")));
+            spellings(root, lines);
         } else {
             rec(lines, "relative", "err:setcwd");
         }
@@ -376,6 +377,20 @@ fn data_safety(root: &Path, lines: &mut Vec<String>) {
     rec(lines, "mm_left", root.join("mm.txt").exists());
     rec(lines, "mm_read", read_to_s(&root.join("mm2.txt")));
 
+    // A folder made, or moved, where one was deleted has none of its files.
+    let saves = root.join("saves");
+    rec(lines, "saves_delete", delete_file(&saves.join("slot.sav")));
+    rec(lines, "saves_rmdir", remove_dir(&saves));
+    rec(lines, "saves_mkdir", create_dir(&saves));
+    rec(lines, "saves_empty", list_dir(&saves));
+    rec(lines, "saves_old", saves.join("slot.sav").exists());
+    rec(lines, "saves_write", try_write(&saves.join("new.sav"), "new"));
+    rec(lines, "saves_list", list_dir(&saves));
+    rec(lines, "slots_away", move_file(&root.join("slots"), &root.join("old_slots")));
+    rec(lines, "slots_back", move_file(&saves, &root.join("slots")));
+    rec(lines, "slots_list", list_dir(&root.join("slots")));
+    rec(lines, "saves_left", saves.exists());
+
     // Deleting and renaming through a handle never reaches a layer.
     rec(lines, "handle_delete", delete_by_handle(&root.join("handle_del.txt")));
     rec(lines, "handle_deleted_left", root.join("handle_del.txt").exists());
@@ -388,6 +403,32 @@ fn data_safety(root: &Path, lines: &mut Vec<String>) {
         "remove_all",
         removed.map_or_else(|e| format!("err:{}", e.raw_os_error().unwrap_or(-1)), |()| "ok".into()),
     );
+}
+
+/// Writes through every way Windows has to spell a path under the root, which is
+/// the current directory.
+#[cfg(windows)]
+fn spellings(root: &Path, lines: &mut Vec<String>) {
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    let long = wide(root);
+    let mut buf = [0u16; 1024];
+    // SAFETY: `long` is NUL-terminated and `buf` has the capacity given.
+    let len = unsafe { GetShortPathNameW(long.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let short = String::from_utf16_lossy(&buf[..len]);
+
+    let root = root.to_str().unwrap();
+    let slashed = root.replace('\\', "/");
+    for (key, path) in [
+        ("spell_rooted", format!("{}\\rooted.txt", &root[2..])),
+        ("spell_drive", format!("{}drive.txt", &root[..2])),
+        ("spell_dotted", format!("{root}.\\dotted.txt.")),
+        ("spell_slashed", format!("//?/{slashed}/slashed.txt")),
+        ("spell_short", format!("{short}\\short.txt")),
+    ] {
+        rec(lines, key, try_write(Path::new(&path), "changed"));
+    }
+    let nul = std::fs::OpenOptions::new().write(true).open("NUL");
+    rec(lines, "nul", nul.map_or_else(|e| e.to_string(), |_| "ok".into()));
 }
 
 // Non-Windows stubs keep `cargo build` happy elsewhere.

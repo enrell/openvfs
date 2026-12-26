@@ -37,6 +37,10 @@ pub enum VfsError {
     /// special files, names that are not UTF-8). Moving or committing it would
     /// destroy them, so nothing was done.
     HiddenEntries(VPath),
+    /// A case-insensitive view cannot tell two entries apart: a layer holds
+    /// both under names that differ only in case (`Readme` and `readme`).
+    /// Changing one would have changed or hidden the other, so nothing was done.
+    AmbiguousCase(VPath),
     /// The backend (or mount) does not accept writes.
     ReadOnly(VPath),
     /// The host or a policy (e.g. [`crate::Symlinks::Deny`]) refuses access.
@@ -76,6 +80,7 @@ impl VfsError {
             | Self::IsADirectory(p)
             | Self::DirectoryNotEmpty(p)
             | Self::HiddenEntries(p)
+            | Self::AmbiguousCase(p)
             | Self::ReadOnly(p)
             | Self::PermissionDenied(p)
             | Self::StorageFull(p)
@@ -105,7 +110,7 @@ impl VfsError {
             Self::PermissionDenied(_) | Self::PathEscapesRoot(_) => io::ErrorKind::PermissionDenied,
             Self::StorageFull(_) => io::ErrorKind::StorageFull,
             Self::CrossDevice { .. } => io::ErrorKind::CrossesDevices,
-            Self::InvalidPath(_) | Self::InvalidInput(_) => io::ErrorKind::InvalidInput,
+            Self::InvalidPath(_) | Self::InvalidInput(_) | Self::AmbiguousCase(_) => io::ErrorKind::InvalidInput,
             Self::Io { source, .. } => source.kind(),
         }
     }
@@ -148,6 +153,7 @@ impl VfsError {
             Self::IsADirectory(p) => Self::IsADirectory(f(p)),
             Self::DirectoryNotEmpty(p) => Self::DirectoryNotEmpty(f(p)),
             Self::HiddenEntries(p) => Self::HiddenEntries(f(p)),
+            Self::AmbiguousCase(p) => Self::AmbiguousCase(f(p)),
             Self::ReadOnly(p) => Self::ReadOnly(f(p)),
             Self::PermissionDenied(p) => Self::PermissionDenied(f(p)),
             Self::StorageFull(p) => Self::StorageFull(f(p)),
@@ -170,6 +176,7 @@ impl fmt::Display for VfsError {
             Self::HiddenEntries(p) => {
                 write!(f, "folder holds entries that would be lost (symlinks, special files or unsupported names): {p}")
             }
+            Self::AmbiguousCase(p) => write!(f, "a layer holds this name in spellings that differ only in case: {p}"),
             Self::ReadOnly(p) => write!(f, "read-only file system: {p}"),
             Self::PermissionDenied(p) => write!(f, "permission denied: {p}"),
             Self::StorageFull(p) => write!(f, "no space left (quota or storage full): {p}"),

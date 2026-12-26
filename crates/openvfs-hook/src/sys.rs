@@ -11,7 +11,9 @@ use std::path::Path;
 
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, SetLastError};
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar, WideCharToMultiByte};
-use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesExW, WIN32_FILE_ATTRIBUTE_DATA};
+use windows_sys::Win32::Storage::FileSystem::{
+    GetFileAttributesExW, GetFullPathNameW, GetLongPathNameW, WIN32_FILE_ATTRIBUTE_DATA,
+};
 use windows_sys::core::{PCSTR, PCWSTR};
 
 /// Reads a NUL-terminated UTF-16 string. `None` for null pointers.
@@ -82,6 +84,45 @@ pub fn wide_str(s: &str) -> Vec<u16> {
     let mut w: Vec<u16> = s.encode_utf16().collect();
     w.push(0);
     w
+}
+
+/// Calls an API that fills a UTF-16 buffer and returns the length, or the size it
+/// needs, or 0 when it fails.
+pub fn path_from(api: impl Fn(*mut u16, u32) -> u32) -> Option<String> {
+    let mut buf = vec![0u16; 512];
+    loop {
+        let n = api(buf.as_mut_ptr(), buf.len() as u32) as usize;
+        if n == 0 {
+            return None;
+        }
+        if n < buf.len() {
+            return Some(String::from_utf16_lossy(&buf[..n]));
+        }
+        buf.resize(n + 1, 0);
+    }
+}
+
+/// `path` as the OS completes it. Reads the current directory, not the disk.
+pub fn full_path(path: &str) -> Option<String> {
+    let path = wide_str(path);
+    // SAFETY: `path` is NUL-terminated; the buffer has the capacity passed along.
+    path_from(|buf, len| unsafe { GetFullPathNameW(path.as_ptr(), len, buf, std::ptr::null_mut()) })
+}
+
+/// The existing, absolute `path` with long names instead of 8.3 ones.
+pub fn long_path(path: &Path) -> Option<String> {
+    let path = wide_path(path);
+    // SAFETY: as in `full_path`.
+    let long = path_from(|buf, len| unsafe { GetLongPathNameW(path.as_ptr(), buf, len) })?;
+    Some(long.strip_prefix("\\\\?\\").map_or_else(|| long.clone(), str::to_owned))
+}
+
+/// The existing `path` with 8.3 names, where the volume has them.
+#[cfg(test)]
+pub fn short_path(path: &Path) -> Option<String> {
+    let path = wide_path(path);
+    // SAFETY: as in `full_path`.
+    path_from(|buf, len| unsafe { windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(path.as_ptr(), buf, len) })
 }
 
 /// Sets the thread's `LastError` like a failing Win32 API would.

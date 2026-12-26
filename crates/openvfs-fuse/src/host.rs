@@ -65,7 +65,7 @@ pub(crate) fn errno(e: &VfsError) -> Errno {
         VfsError::PermissionDenied(_) | VfsError::PathEscapesRoot(_) => Errno::EACCES,
         VfsError::StorageFull(_) => Errno::ENOSPC,
         VfsError::CrossDevice { .. } => Errno::EXDEV,
-        VfsError::InvalidPath(_) | VfsError::InvalidInput(_) => Errno::EINVAL,
+        VfsError::InvalidPath(_) | VfsError::InvalidInput(_) | VfsError::AmbiguousCase(_) => Errno::EINVAL,
         VfsError::Io { source, .. } => io_errno(source),
         _ => Errno::EIO,
     }
@@ -167,6 +167,13 @@ pub(crate) struct Host {
     /// Dropped by every change made through the mount.
     folded: RwLock<HashMap<VPath, Arc<HashMap<String, String>>>>,
     next_fh: AtomicU64,
+    /// Held for writing while a rename runs, from the backend's part to the
+    /// inode table's and the open handles'; for reading by every request that
+    /// goes from an inode or a handle to a backend path. Without it a write
+    /// could land in, and be acknowledged for, a copy that the rename of a
+    /// folder is about to delete. Taken once per request, before anything else.
+    /// Reads do without: whichever copy they reach has the same bytes.
+    paths: RwLock<()>,
     /// Bumped when the bytes behind a path may have moved in the backend: a
     /// layered one copies a file up when it is first opened for writing, and
     /// moves a folder by copying it. Read handles older than that reopen.
@@ -190,8 +197,15 @@ impl Host {
             overrides: Mutex::new(HashMap::new()),
             folded: RwLock::new(HashMap::new()),
             next_fh: AtomicU64::new(1),
+            paths: RwLock::new(()),
             epoch: AtomicU64::new(0),
         }
+    }
+
+    /// Runs a request during which no path changes.
+    fn steady<T>(&self, request: impl FnOnce() -> T) -> T {
+        let _paths = read(&self.paths);
+        request()
     }
 
     // --- lookups ---------------------------------------------------------------
@@ -570,6 +584,7 @@ impl Host {
             return Err(Errno::EINVAL);
         }
         self.writable()?;
+        let _paths = write(&self.paths);
         let (from_dir, to_dir) = (self.path_of(parent)?, self.path_of(newparent)?);
         let name = component(name).map_err(|_| Errno::ENOENT)?;
         let newname = component(newname)?;
@@ -612,13 +627,13 @@ impl fuser::Filesystem for Host {
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let found = (|| {
+        let found = self.steady(|| {
             let ppath = self.path_of(parent.0)?;
             let name = component(name).map_err(|_| Errno::ENOENT)?;
             let (path, meta) = self.resolve(&ppath, name)?.ok_or(Errno::ENOENT)?;
             let ino = self.ino_of(&path);
             Ok::<_, Errno>(self.attr(ino, &meta))
-        })();
+        });
         match found {
             Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
             Err(e) => reply.error(e),
@@ -626,7 +641,7 @@ impl fuser::Filesystem for Host {
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
-        match self.getattr_of(ino.0, fh.map(|f| f.0)) {
+        match self.steady(|| self.getattr_of(ino.0, fh.map(|f| f.0))) {
             Ok(attr) => reply.attr(&TTL, &attr),
             Err(e) => reply.error(e),
         }
@@ -652,7 +667,7 @@ impl fuser::Filesystem for Host {
     ) {
         let ino = ino.0;
         let fh = fh.map(|f| f.0);
-        let result = (|| {
+        let result = self.steady(|| {
             if let Some(size) = size {
                 self.set_size(ino, fh, size)?;
             }
@@ -670,7 +685,7 @@ impl fuser::Filesystem for Host {
                 });
             }
             self.getattr_of(ino, fh)
-        })();
+        });
         match result {
             Ok(attr) => reply.attr(&TTL, &attr),
             Err(e) => reply.error(e),
@@ -678,21 +693,21 @@ impl fuser::Filesystem for Host {
     }
 
     fn mkdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, mode: u32, umask: u32, reply: ReplyEntry) {
-        match self.do_mkdir(parent.0, name, mode, umask) {
+        match self.steady(|| self.do_mkdir(parent.0, name, mode, umask)) {
             Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
             Err(e) => reply.error(e),
         }
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        match self.do_remove(parent.0, name, false) {
+        match self.steady(|| self.do_remove(parent.0, name, false)) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e),
         }
     }
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        match self.do_remove(parent.0, name, true) {
+        match self.steady(|| self.do_remove(parent.0, name, true)) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e),
         }
@@ -715,7 +730,7 @@ impl fuser::Filesystem for Host {
     }
 
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
-        match self.do_open(ino.0, flags.0) {
+        match self.steady(|| self.do_open(ino.0, flags.0)) {
             Ok((fh, open_flags)) => reply.opened(FileHandle(fh), open_flags),
             Err(e) => reply.error(e),
         }
@@ -750,7 +765,8 @@ impl fuser::Filesystem for Host {
         _lock_owner: Option<fuser::LockOwner>,
         reply: ReplyWrite,
     ) {
-        match self.do_write(fh.0, offset, data, write_flags.contains(WriteFlags::FUSE_WRITE_CACHE)) {
+        let cached = write_flags.contains(WriteFlags::FUSE_WRITE_CACHE);
+        match self.steady(|| self.do_write(fh.0, offset, data, cached)) {
             Ok(n) => reply.written(n),
             Err(e) => reply.error(e),
         }
@@ -789,7 +805,7 @@ impl fuser::Filesystem for Host {
     }
 
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        match self.snapshot(ino.0) {
+        match self.steady(|| self.snapshot(ino.0)) {
             Ok(listing) => {
                 let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
                 write(&self.dirs).insert(fh, Arc::new(listing));
@@ -829,14 +845,14 @@ impl fuser::Filesystem for Host {
     }
 
     fn access(&self, _req: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
-        let result = (|| {
+        let result = self.steady(|| {
             let path = self.path_of(ino.0)?;
             self.fs.metadata(&path).map_err(|e| errno(&e))?;
             if mask.contains(AccessFlags::W_OK) {
                 self.writable()?;
             }
             Ok::<_, Errno>(())
-        })();
+        });
         match result {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e),
@@ -853,7 +869,7 @@ impl fuser::Filesystem for Host {
         flags: i32,
         reply: ReplyCreate,
     ) {
-        match self.do_create(parent.0, name, mode, umask, flags) {
+        match self.steady(|| self.do_create(parent.0, name, mode, umask, flags)) {
             Ok((attr, fh)) => reply.created(&TTL, &attr, Generation(0), FileHandle(fh), FopenFlags::empty()),
             Err(e) => reply.error(e),
         }
@@ -874,7 +890,7 @@ impl fuser::Filesystem for Host {
             reply.error(Errno::EOPNOTSUPP);
             return;
         }
-        let result = (|| {
+        let result = self.steady(|| {
             let of = self.file(fh.0)?;
             let mut st = lock(&of.state);
             self.make_writable(&of, &mut st)?;
@@ -886,7 +902,7 @@ impl fuser::Filesystem for Host {
             drop(st);
             self.set_override(ino.0, |o| o.mtime = None);
             Ok::<_, Errno>(())
-        })();
+        });
         match result {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e),
