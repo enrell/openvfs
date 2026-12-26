@@ -33,8 +33,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the pr
   denied.
 - A case-insensitive `OverlayFs` refuses, with `AmbiguousCase`, to change an entry when the same layer has another
   one whose name differs only in case, and to commit onto such a pair. Reading and listing still work.
-- `OverlayFs::rename` and recursive removal refuse, with `HiddenEntries`, a folder whose upper part holds entries
-  the view does not show.
+- When the upper part of a folder holds entries the view does not show, `OverlayFs` refuses to remove it with
+  `remove_dir` (`DirectoryNotEmpty`), and to rename it if a lower layer has the folder too (`HiddenEntries`).
+  `remove_dir_all` still removes it.
 
 ### Fixed
 - Mounting one backend twice, also through `Arc`, `ReadOnlyFs` or `CaseFoldFs`, no longer makes a copy or a rename
