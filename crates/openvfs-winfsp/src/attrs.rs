@@ -145,6 +145,12 @@ impl AttrMap {
         attrs
     }
 
+    /// Default attrs for a file that has no path any more, only open handles.
+    #[must_use]
+    pub fn unnamed(&self, meta: &Metadata) -> Attrs {
+        Attrs::fresh(0, meta, self.default_time)
+    }
+
     /// Stores `attrs` for `path` (after Create/SetBasicInfo/Overwrite).
     pub fn set(&self, path: &VPath, attrs: Attrs) {
         write(&self.map).insert(path.clone(), attrs);

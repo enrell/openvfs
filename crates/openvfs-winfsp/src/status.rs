@@ -44,6 +44,7 @@ pub const STATUS_UNEXPECTED_IO_ERROR: NtStatus = -0x3FFF_FF17; // 0xC00000E9
 pub const STATUS_NOT_A_DIRECTORY: NtStatus = -0x3FFF_FEFD; // 0xC0000103
 pub const STATUS_DIRECTORY_NOT_EMPTY: NtStatus = -0x3FFF_FEFF; // 0xC0000101
 pub const STATUS_CANNOT_DELETE: NtStatus = -0x3FFF_FEDF; // 0xC0000121
+pub const STATUS_FILE_DELETED: NtStatus = -0x3FFF_FEDD; // 0xC0000123
 pub const STATUS_FILE_CLOSED: NtStatus = -0x3FFF_FED8; // 0xC0000128
 
 /// `true` when `status` is an NT success code (`STATUS_*` severity 0/1).
@@ -84,7 +85,7 @@ pub fn status_of(err: &VfsError, ancestor: bool) -> NtStatus {
         VfsError::StorageFull(_) => STATUS_DISK_FULL,
         VfsError::CrossDevice { .. } => STATUS_NOT_SAME_DEVICE,
         VfsError::InvalidPath(_) => STATUS_OBJECT_NAME_INVALID,
-        VfsError::InvalidInput(_) => STATUS_INVALID_PARAMETER,
+        VfsError::InvalidInput(_) | VfsError::AmbiguousCase(_) => STATUS_INVALID_PARAMETER,
         VfsError::Io { source, .. } => status_of_io(source.kind()),
         // `VfsError` is non_exhaustive — future variants degrade to a generic
         // I/O failure rather than breaking compilation.
