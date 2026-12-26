@@ -16,7 +16,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the pr
   listings are cached and dropped by every change made through the wrapper. Runs the conformance and differential
   suites over memory, a host folder, and an overlay of case-folded layers.
 - `open-vfs`: `VfsError::HiddenEntries`, and the defaulted `FileSystem` methods `replace_file`,
-  `has_hidden_entries`, `host_location` and `is_same_entry`.
+  `has_hidden_entries`, `host_location`, `is_same_entry`, `entry_id` (with `EntryId`) and `refresh`; and
+  `VfsError::AmbiguousCase`.
 
 ### Changed
 - `ops::write_atomic` replaces through `replace_file`: on a host folder the file keeps its mode and, where
@@ -30,8 +31,29 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the pr
   overwrite layer (including `MAXIMUM_ALLOWED` and `GENERIC_ALL`), and doing so for a folder those provide is
   denied. Handle-relative deletes there, such as `std::fs::remove_dir_all` on a mod folder, fail with access
   denied.
+- A case-insensitive `OverlayFs` refuses, with `AmbiguousCase`, to change an entry when the same layer has another
+  one whose name differs only in case, and to commit onto such a pair. Reading and listing still work.
+- `OverlayFs::rename` and recursive removal refuse, with `HiddenEntries`, a folder whose upper part holds entries
+  the view does not show.
 
 ### Fixed
+- Mounting one backend twice, also through `Arc`, `ReadOnlyFs` or `CaseFoldFs`, no longer makes a copy or a rename
+  onto the same file empty or delete it, nor a copy of a folder into itself run without end (`open-vfs`).
+- A move out of a read-only mount is refused before anything is written: it used to replace the destination, or
+  leave a copy there, and then fail (`open-vfs`).
+- `PhysicalFs` with `Symlinks::FollowWithinRoot`: renaming a link onto the file it points to is refused instead of
+  destroying the file (`open-vfs`).
+- After `OverlayFs::commit` or `reset`, read-only `PhysicalFs` layers forget what they had cached. A stale cache
+  made the overlay show, copy up and commit again the content from before (`open-vfs`).
+- On a case-insensitive overlay, deleting, renaming or committing one of two names that differ only in case no
+  longer takes the other one (`open-vfs`).
+- `openvfs-fuse`: writes to a file while its folder is being renamed are no longer lost.
+- `openvfs-winfsp`: every open handle follows a rename, not only the one that asked for it. Before, closing
+  another handle could delete a new file created at the old name, and writes that worked were reported as failed.
+- `openvfs-hook`: more ways to spell a path no longer bypass the view and write to the real folder: `\dir\file`,
+  `C:file`, a trailing dot on a folder, `//?/C:/...` and 8.3 short names. Devices such as `NUL` are left alone.
+- `openvfs-hook`: a folder created, or moved, where another was deleted starts empty instead of showing the deleted
+  files of the layers again.
 - Moving or removing a folder no longer loses entries the view does not show (symlinks, special files,
   unsupported names): it is refused (`open-vfs`).
 - Copying or renaming a file onto itself through a hard link or a second mount of the same folder no longer
