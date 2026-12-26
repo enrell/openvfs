@@ -184,11 +184,13 @@ fn a_file_is_not_copied_or_moved_onto_its_own_other_name() {
         "move onto the hard link",
         |v| v.vfs.rename(v.source("pair/one"), v.target("pair/two")),
         |way, before| {
-            match way {
-                // A rename between two names of one file does nothing.
-                Way::Physical | Way::Following | Way::CaseFolded | Way::TwoMounts => before.clone(),
-                // To an overlay they are two files: the move drops the first name.
-                Way::Overlay | Way::OverlayIgnoringCase => without(before, "pair/one"),
+            // Where the two names are known to be one file, the move does
+            // nothing. An overlay takes them for two files, and so does Windows
+            // (NTFS drops the first name): the content stays under the second.
+            if cfg!(windows) || matches!(way, Way::Overlay | Way::OverlayIgnoringCase) {
+                without(before, "pair/one")
+            } else {
+                before.clone()
             }
         },
     );

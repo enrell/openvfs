@@ -182,7 +182,8 @@ impl Vfs {
     /// a plain rename (a directory is never merged into an existing one). That
     /// fallback is not atomic. It moves only what the source lists, so a folder
     /// holding anything else is refused with [`VfsError::HiddenEntries`], and
-    /// two paths that reach the same host file or folder are left alone.
+    /// two paths that reach the same host file or folder are left alone, except
+    /// that a new spelling of the name (`a.txt` to `A.txt`) is carried out.
     pub fn rename(&self, from: impl AsRef<str>, to: impl AsRef<str>) -> Result<()> {
         let (from, to) = (VPath::new(from)?, VPath::new(to)?);
         match self.fs.rename(&from, &to) {
@@ -193,7 +194,7 @@ impl Vfs {
                 // move, and copying it over itself and deleting "the original"
                 // would destroy it.
                 if locations.as_ref().is_some_and(|(src, dst)| crate::physical::same_file(src, dst)) {
-                    return Ok(());
+                    return self.respell(&from, &to);
                 }
                 match self.fs.metadata(&to) {
                     Ok(dst) if dst.is_dir() => return Err(VfsError::AlreadyExists(to)),
@@ -215,6 +216,19 @@ impl Vfs {
             }
             other => other,
         }
+    }
+
+    /// `from` and `to` are one host entry under two virtual names, so there is
+    /// nothing to move; a change of case is still made, beside `from`.
+    fn respell(&self, from: &VPath, to: &VPath) -> Result<()> {
+        let (Some(parent), Some(name), Some(other)) = (from.parent(), to.file_name(), to.parent()) else {
+            return Ok(());
+        };
+        let respelled = parent.child(name);
+        if respelled != *from && respelled.eq_ignore_case(from) && self.fs.is_same_entry(&parent, &other) {
+            return self.fs.rename(from, &respelled);
+        }
+        Ok(())
     }
 
     /// Copies one file, returning the number of bytes copied.

@@ -40,6 +40,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the pr
   that only change case (`open-vfs`).
 - `copy_dir_all` of a folder into itself under another spelling (a case-insensitive backend) or through a
   second mount of the same backend no longer copies without end: it is refused (`open-vfs`).
+- A rename that only changes case, between two mounts of one host folder, is now carried out instead of
+  returning `Ok` and doing nothing (`open-vfs`).
 - `openvfs-winfsp`: the read-only attribute can be cleared again (for the life of the mount); replacing a
   file under another spelling replaces it; layers that spell a name differently list it once; a rename that only
   changes case is no longer reported as a collision.
