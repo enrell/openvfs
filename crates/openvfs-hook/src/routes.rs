@@ -18,10 +18,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
+use crate::sys;
 
 /// Marker suffix for whiteouts inside the overwrite layer. A zero-byte file
 /// named `<name>.ovh-deleted` inside `overwrite/<dir>/` hides the
-/// corresponding `<name>` from all lower layers.
+/// corresponding `<name>`, with everything below it, from all lower layers.
 pub const WHITEOUT_SUFFIX: &str = ".ovh-deleted";
 
 /// A single mod layer: a directory projected at the virtual root.
@@ -43,8 +44,8 @@ pub struct Routes {
     root: PathBuf,
     /// Folded components of every spelling of the root, used for prefix
     /// matching (`["c:", "game", "data"]`): as configured, and resolved. They
-    /// differ when the configured path has 8.3 short names or goes through a
-    /// junction, and a program may use either.
+    /// differ when the configured path goes through a junction, and a program
+    /// may use either.
     root_spellings: Vec<Vec<String>>,
     /// Directory that receives captured writes (highest priority).
     overwrite: PathBuf,
@@ -64,51 +65,30 @@ pub fn fold(s: &str) -> String {
     s.chars().flat_map(char::to_lowercase).collect()
 }
 
-/// `true` for `C:\`-style absolute paths (or `C:/`, normalized later).
-fn is_drive_absolute(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/')
-}
-
-/// `true` for drive-relative (`C:foo`) paths — never virtualized.
-fn is_drive_relative(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && !is_drive_absolute(s)
-}
-
-/// Converts a Win32 path to a normalized absolute form with `\` separators.
+/// Converts a Win32 path to an absolute form with `\` separators, naming what
+/// the OS would open: `GetFullPathNameW` applies the current directory and
+/// drive (`a`, `\a`, `C:a`), `/`, `.` and `..`, and the dots and spaces that
+/// Windows ignores at the end of a name. Extended and device prefixes
+/// (`\\?\`, `\\.\`, `\\?\UNC\`) are dropped, and 8.3 short names are replaced by
+/// the long ones. `None` for devices (`NUL`, `\\.\pipe\x`) and empty paths.
 ///
-/// Handles `\\?\` / `\\.\` prefixes, `\\?\UNC\`, `/` separators, `.`/`..`
-/// components, duplicate separators and a trailing backslash. Relative paths
-/// are resolved against the process current directory; drive-relative
-/// (`C:foo`) paths return `None` (the caller passes them through).
-///
-/// This performs no I/O: it neither canonicalizes links nor hits the disk.
+/// Links are not resolved. The disk is only read for a name with a `~`.
 pub fn normalize(raw: &str) -> Option<String> {
-    let mut s = raw.trim().to_owned();
-    // Strip NT-style extended prefixes. `\\?\UNC\server\share` -> `\\server\share`.
-    if let Some(rest) = s.strip_prefix("\\\\?\\") {
-        s = rest.to_owned();
-        if let Some(unc) = s.strip_prefix("UNC\\") {
-            s = format!("\\\\{unc}");
-        }
-    } else if let Some(rest) = s.strip_prefix("\\\\.\\") {
-        s = rest.to_owned();
+    if ["conin$", "conout$"].iter().any(|console| raw.eq_ignore_ascii_case(console)) {
+        return None;
     }
-    s = s.replace('/', "\\");
-
-    if !s.starts_with("\\\\") && !is_drive_absolute(&s) {
-        if is_drive_relative(&s) {
-            return None; // drive-relative: bail, let the real API decide
-        }
-        if s.is_empty() {
-            return None;
-        }
-        // Relative path: join with the process CWD, then normalize.
-        let cwd = std::env::current_dir().ok()?;
-        s = format!("{}\\{s}", cwd.to_string_lossy().trim_end_matches('\\'));
-        // Re-run prefix normalization on the joined string.
-        return normalize(&s);
+    // Only this exact prefix turns the OS's own normalization off.
+    let full = if raw.starts_with(r"\\?\") { raw.to_owned() } else { sys::full_path(raw)? };
+    let s = match full.strip_prefix(r"\\?\").or_else(|| full.strip_prefix(r"\\.\")) {
+        Some(rest) if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"UNC\")) => format!(r"\\{}", &rest[4..]),
+        Some(rest) => rest.to_owned(),
+        None => full,
+    };
+    let s = s.replace('/', "\\");
+    let bytes = s.as_bytes();
+    let on_drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1..3] == *b":\\";
+    if !on_drive && !s.starts_with(r"\\") {
+        return None;
     }
 
     // Split into head ("C:" or "\\server\share") + components.
@@ -144,7 +124,27 @@ pub fn normalize(raw: &str) -> Option<String> {
         out.push('\\');
         out.push_str(&comps.join("\\"));
     }
-    Some(out)
+    Some(expand_short_names(out))
+}
+
+/// Replaces 8.3 short names (`LONGNA~1`) in a normalized path by the long ones.
+/// What does not exist on disk stays as it is.
+fn expand_short_names(path: String) -> String {
+    let names: Vec<&str> = path.split('\\').collect();
+    let Some(last) = names.iter().rposition(|name| name.contains('~')) else { return path };
+    // The end of the path may exist only in the view, so try shorter ones too.
+    for end in (2..=last + 1).rev().filter(|&end| names[end - 1].contains('~')) {
+        let Some(long) = sys::long_path(Path::new(&names[..end].join("\\"))) else { continue };
+        let long: Vec<&str> = long.split('\\').collect();
+        if long.len() == end {
+            let expanded = names.iter().enumerate().map(|(i, name)| match long.get(i) {
+                Some(long) if name.contains('~') => *long,
+                _ => *name,
+            });
+            return expanded.collect::<Vec<_>>().join("\\");
+        }
+    }
+    path
 }
 
 /// Normalizes and case-folds `raw`.
@@ -236,6 +236,17 @@ impl Routes {
         Some(comps[root.len()..].join("\\"))
     }
 
+    /// [`Routes::rel_under_root`] for what a search is given: the last component
+    /// is a pattern, where a trailing dot counts (`*.`).
+    pub fn rel_of_pattern(&self, raw: &str) -> Option<String> {
+        let (dir, pattern) = raw.split_at(raw.rfind(['\\', '/', ':']).map_or(0, |i| i + 1));
+        if !pattern.contains(['*', '?', '<', '>', '"']) {
+            return self.rel_under_root(raw);
+        }
+        let dir = self.rel_under_root(if dir.is_empty() { "." } else { dir })?;
+        Some(if dir.is_empty() { pattern.to_owned() } else { format!("{dir}\\{pattern}") })
+    }
+
     /// Like [`Routes::rel_under_root`], for a path inside the overwrite
     /// directory (e.g. what a captured handle reports about itself).
     pub fn rel_in_overwrite(&self, raw: &str) -> Option<String> {
@@ -304,14 +315,25 @@ impl Routes {
         std::fs::File::create(&marker).map(|_| ())
     }
 
-    /// Removes the whiteout marker for `rel`, if present.
+    /// Called when `rel` exists in the overwrite layer again: removes its
+    /// whiteout marker, if there is one. The marker of a lower *folder* stays.
+    /// The new entry wins over it anyway, and what the old folder held was
+    /// deleted with it and must not come back.
     pub fn clear_deleted(&self, rel: &str) {
-        let _ = std::fs::remove_file(self.marker_path(rel));
+        if !self.lowers(rel).any(|p| p.is_dir()) {
+            let _ = std::fs::remove_file(self.marker_path(rel));
+        }
     }
 
-    /// `true` if a layer below the overwrite dir provides `rel`.
+    /// The paths that would provide `rel` below the overwrite dir, best first.
+    fn lowers(&self, rel: &str) -> impl Iterator<Item = PathBuf> {
+        self.layers.iter().map(move |l| join_rel(&l.dir, rel)).chain(std::iter::once(self.base_path(rel)))
+    }
+
+    /// `true` if a layer below the overwrite dir provides `rel`, and no whiteout
+    /// hides it yet.
     pub fn lower_provides(&self, rel: &str) -> bool {
-        self.layers.iter().any(|l| join_rel(&l.dir, rel).exists()) || self.base_path(rel).exists()
+        self.lowers(rel).any(|p| p.exists()) && !self.is_deleted(rel)
     }
 
     /// Resolves `rel` for a read: highest-priority provider, honoring
@@ -327,14 +349,7 @@ impl Routes {
         if self.is_deleted(rel) {
             return None;
         }
-        for layer in &self.layers {
-            let p = join_rel(&layer.dir, rel);
-            if p.exists() {
-                return Some(p);
-            }
-        }
-        let base = self.base_path(rel);
-        base.exists().then_some(base)
+        self.lowers(rel).find(|p| p.exists())
     }
 
     /// `true` if `path` lives inside the overwrite directory.
@@ -399,10 +414,11 @@ impl Routes {
         // Apply whiteouts: a marker hides everything except a real overwrite
         // entry of the same name (which means the file was recreated).
         merged.retain(|folded, v| !(hidden.contains(folded) && !v.3));
-        // An ancestor-dir whiteout also hides the entire directory.
-        if self.is_deleted(rel_dir) && !merged.values().any(|v| v.3) && !ov_dir.exists() {
-            dir_exists = false;
-            merged.clear();
+        // A whiteout of the directory itself, or of one above it, hides what the
+        // lower sources have in it. One created since then is in the overwrite.
+        if self.is_deleted(rel_dir) {
+            dir_exists = ov_dir.is_dir();
+            merged.retain(|_, v| v.3);
         }
 
         let entries = merged.into_values().map(|(name, real, is_dir, _)| MergedEntry { name, real, is_dir }).collect();
@@ -493,5 +509,90 @@ mod tests {
             assert_eq!(routes.rel_under_root(file.to_str().unwrap()).as_deref(), Some("Data.txt"), "{file:?}");
         }
         assert!(routes.is_protected(link.join("mod").join("x").to_str().unwrap()));
+    }
+
+    /// `dir/long folder name/{game,mod,overwrite}`, and the routes over them.
+    fn fixture(dir: &Path) -> (PathBuf, Routes) {
+        let dir = dir.join("long folder name");
+        for sub in ["game", "mod", "overwrite"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let routes = Routes::new(&Config {
+            virtual_root: dir.join("game"),
+            overwrite: dir.join("overwrite"),
+            layers: vec![config::Layer { name: "m".into(), dir: dir.join("mod"), enabled: true }],
+        })
+        .unwrap();
+        (dir, routes)
+    }
+
+    fn write(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "x").unwrap();
+    }
+
+    #[test]
+    fn every_spelling_of_a_path_is_the_same_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let (dir, routes) = fixture(temp.path());
+        let game = dir.join("game").to_str().unwrap().to_owned();
+        let slashed = game.replace('\\', "/");
+        for path in [
+            format!("{game}\\Data.txt"),
+            format!("{game}.\\Data.txt"),
+            format!("{game}\\Data.txt. ."),
+            format!("{game}\\.\\sub\\..\\\\Data.txt"),
+            format!("{slashed}/Data.txt"),
+            format!("//?/{slashed}/Data.txt"),
+            format!("//./{slashed}/Data.txt"),
+            format!("\\\\?\\{game}\\Data.txt"),
+            format!("\\\\.\\{game}\\Data.txt"),
+            format!("{}\\Data.txt", game.to_uppercase()),
+            format!("{}\\Data.txt", sys::short_path(Path::new(&game)).unwrap()),
+        ] {
+            let rel = routes.rel_under_root(&path).map(|rel| fold(&rel));
+            assert_eq!(rel.as_deref(), Some("data.txt"), "{path}");
+        }
+        assert_eq!(routes.rel_of_pattern(&format!("{game}.\\sub\\*.")).as_deref(), Some("sub\\*."));
+        for path in ["NUL", "nul", "CONOUT$", r"\\.\pipe\x", r"\\.\C:", ""] {
+            assert_eq!(normalize(path), None, "{path}");
+        }
+
+        let cwd = std::env::current_dir().unwrap();
+        let drive = normalize(cwd.to_str().unwrap()).unwrap()[..2].to_owned();
+        assert_eq!(normalize(r"\a\b"), Some(format!(r"{drive}\a\b")));
+        assert_eq!(normalize("/a/b"), Some(format!(r"{drive}\a\b")));
+        assert_eq!(normalize(&format!("{drive}a")), normalize("a"));
+    }
+
+    #[test]
+    fn a_folder_made_where_one_was_deleted_starts_empty() {
+        let temp = tempfile::tempdir().unwrap();
+        let (dir, routes) = fixture(temp.path());
+        write(&dir.join("game").join("saves").join("one.sav"));
+        write(&dir.join("mod").join("saves").join("deep").join("two.sav"));
+        assert_eq!(routes.enumerate("saves").0.len(), 2);
+
+        routes.mark_deleted("saves").unwrap();
+        assert!(!routes.exists("saves") && !routes.lower_provides("saves"));
+        assert!(!routes.enumerate("saves").1);
+
+        std::fs::create_dir(routes.overwrite_path("saves")).unwrap();
+        routes.clear_deleted("saves");
+        assert!(routes.is_dir("saves"));
+        assert!(routes.enumerate("saves").0.is_empty());
+        for hidden in ["saves\\one.sav", "saves\\deep", "saves\\deep\\two.sav"] {
+            assert!(!routes.exists(hidden) && !routes.lower_provides(hidden), "{hidden}");
+        }
+        write(&routes.overwrite_path("saves\\deep\\new.sav"));
+        let names = |rel| routes.enumerate(rel).0.into_iter().map(|e| e.name).collect::<Vec<_>>();
+        assert_eq!((names("saves"), names("saves\\deep")), (vec!["deep".into()], vec!["new.sav".to_owned()]));
+
+        // A file has nothing below it: its marker goes.
+        write(&dir.join("game").join("file"));
+        routes.mark_deleted("file").unwrap();
+        write(&routes.overwrite_path("file"));
+        routes.clear_deleted("file");
+        assert!(!routes.is_deleted("file"));
     }
 }

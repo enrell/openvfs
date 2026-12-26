@@ -472,7 +472,9 @@ fn finish_search(
     dirs_only: bool,
     case_sensitive: bool,
 ) -> Result<(Vec<WIN32_FIND_DATAW>, HANDLE), u32> {
-    let Some(rel_pat) = routes.rel_under_root(raw_path) else {
+    // The root itself is an entry of the folder it is in, which is not ours
+    // (`GetShortPathNameW` looks it up like this).
+    let Some(rel_pat) = routes.rel_of_pattern(raw_path).filter(|rel| !rel.is_empty()) else {
         return Err(u32::MAX); // sentinel: not ours, caller passes through
     };
     let entries = start_search(routes, &rel_pat, dirs_only, case_sensitive)?;
@@ -838,7 +840,7 @@ fn imp_create_directory_w(name: PCWSTR, sa: *const SECURITY_ATTRIBUTES) -> BOOL 
     let target = routes.overwrite_path(&rel);
     match std::fs::create_dir(&target) {
         Ok(()) => {
-            routes.clear_deleted(&rel); // recreation unhides
+            routes.clear_deleted(&rel);
             1
         }
         Err(e) => {
@@ -1179,18 +1181,8 @@ fn recase(routes: &Routes, dr: &str, source: &Path) -> Result<(), u32> {
 
 /// The host path of what `h` is open on.
 fn final_path(h: HANDLE) -> Option<String> {
-    let mut buf = vec![0u16; 512];
-    loop {
-        // SAFETY: `buf` has the capacity passed along.
-        let n = unsafe { FileSystem::GetFinalPathNameByHandleW(h, buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
-        if n == 0 {
-            return None;
-        }
-        if n < buf.len() {
-            return Some(String::from_utf16_lossy(&buf[..n]));
-        }
-        buf.resize(n + 1, 0);
-    }
+    // SAFETY: the buffer has the capacity passed along.
+    sys::path_from(|buf, len| unsafe { FileSystem::GetFinalPathNameByHandleW(h, buf, len, 0) })
 }
 
 /// The relative path of what `h` is open on, if that is in the overwrite layer.
@@ -1234,12 +1226,11 @@ fn set_disposition(routes: &Routes, h: HANDLE, delete: bool, real: impl Fn() -> 
     let ok = real();
     if ok != 0
         && let Some(rel) = rel
-        && routes.lower_provides(&rel)
     {
-        if delete {
-            let _ = routes.mark_deleted(&rel);
-        } else {
+        if !delete {
             routes.clear_deleted(&rel);
+        } else if routes.lower_provides(&rel) {
+            let _ = routes.mark_deleted(&rel);
         }
     }
     ok
